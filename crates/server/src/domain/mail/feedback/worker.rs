@@ -14,7 +14,7 @@ use super::{
     FeedbackPoll, FeedbackQueueStatus,
 };
 use crate::{
-    database::store::DatabaseAdmissionError,
+    database::{DatabaseAdmissionError, SubscriberMutationError, SubscriberStore},
     domain::mail::{
         campaign::CampaignId,
         controls::MailControls,
@@ -24,7 +24,6 @@ use crate::{
             ApplyFeedback, BeginFeedbackRun, FeedbackHealth, FeedbackKind as StoredFeedbackKind,
             FeedbackObservation, FeedbackPollAdmission, FeedbackPollIntent,
             RecordFeedbackObservation, SubscriberCommandError, SubscriberDigest,
-            store::{SubscriberMutationError, SubscriberStore},
         },
     },
 };

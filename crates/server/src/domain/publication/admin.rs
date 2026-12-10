@@ -39,7 +39,7 @@ use crate::{
         problem::{AdminProblem, AdminProblemEnvelope, problem_response},
         request_id::RequestId,
     },
-    database::store::{DatabaseAdmissionError, DatabaseCommandError, DatabaseMutationError},
+    database::{DatabaseAdmissionError, DatabaseCommandError, DatabaseMutationError},
     render::{ContentCatalog, render_bound_post_preview},
 };
 
@@ -1055,13 +1055,11 @@ mod tests {
     use super::*;
     use crate::{
         admin::test_support::ProtectedAdminHarness,
-        domain::{
-            profile::ProfileStore,
-            publication::{
-                MAX_PUBLIC_ROUTES, PublishedPostRevision,
-                activation::PublicationCoordinator,
-                store::{PublicationRoute, PublicationRouteSetError, PublicationStore},
-            },
+        database::{ProfileStore, PublicationStore},
+        domain::publication::{
+            MAX_PUBLIC_ROUTES, PublishedPostRevision,
+            activation::PublicationCoordinator,
+            store::{PublicationRoute, PublicationRouteSetError},
         },
         frontend_assets::embedded_manifest,
         render::{compile_content_catalog, render_site_shell, snapshot_store},
@@ -1327,7 +1325,6 @@ mod tests {
         let readers = SqlitePoolOptions::new()
             .connect_lazy("sqlite::memory:")
             .unwrap();
-        let (mutations, _receiver) = tokio::sync::mpsc::channel(1);
         let mut candidates =
             std::collections::BTreeMap::from([(content_digest.clone(), Arc::clone(&candidate))]);
         candidates
@@ -1341,8 +1338,8 @@ mod tests {
             ledger,
             site,
             activator,
-            store: PublicationStore::new(readers.clone(), mutations.clone()),
-            profiles: ProfileStore::new(readers, mutations),
+            store: PublicationStore::read_only(readers.clone()),
+            profiles: ProfileStore::read_only(readers),
             tip_recipient: None,
             frontend: embedded_manifest(),
             source_commit: None,

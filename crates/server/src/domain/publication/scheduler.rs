@@ -6,13 +6,15 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::database::store::{DatabaseAdmissionError, DatabaseCommandError, DatabaseMutationError};
+use crate::database::{
+    DatabaseAdmissionError, DatabaseCommandError, DatabaseMutationError, PublicationStore,
+};
 
 use super::{
     activation::{
         PublicationActivationError, PublicationCoordinatorHandle, PublicationCoordinatorUnavailable,
     },
-    store::{PublicationRouteOwnershipError, PublicationStore, StartupSnapshotLoadError},
+    store::{PublicationRouteOwnershipError, StartupSnapshotLoadError},
 };
 
 const RETRY_DELAY: Duration = Duration::from_millis(100);
@@ -250,12 +252,11 @@ mod tests {
                 .unwrap();
             let initial_digest = initial.digest.clone();
             let root = Arc::new(tempfile::tempdir().unwrap());
-            let database = database::bootstrap(database_configuration(
+            let (stores, writer) = database::open(database_configuration(
                 &root.path().join("state/maincopy.db"),
             ))
             .await
             .unwrap();
-            let (stores, writer) = database.into_store(8);
             let writer = SupervisedTask::spawn(Arc::clone(&root), |cancellation| async move {
                 writer.run(cancellation).await.unwrap();
             });
@@ -517,7 +518,9 @@ mod tests {
             running.handle.scheduler_wakeup(),
             cancellation.clone(),
         );
-        tokio::time::pause();
+        // Real SQLite and `sole-writer` I/O use Tokio timers (`queue_wait` and
+        // pool acquire timeouts), so measure the 100ms retry delay on real time
+        // rather than pausing the clock across blocking database work.
         let started = tokio::time::Instant::now();
 
         assert_eq!(
@@ -527,10 +530,6 @@ mod tests {
         assert!(tokio::time::Instant::now().duration_since(started) >= RETRY_DELAY);
         assert!(readiness.is_ready());
         assert!(running.handle.read().ledger.is_empty());
-        // SQLx's pool acquisition deadline also uses Tokio time. Restore the
-        // real clock before inspecting durable state so automatic advancement
-        // cannot race a returned read connection under parallel test load.
-        tokio::time::resume();
         let durable = running.store.startup_snapshot_state().await.unwrap();
         assert_eq!(durable.scheduled.len(), 1);
         assert_eq!(durable.scheduled[0].publication_id, publication_id);

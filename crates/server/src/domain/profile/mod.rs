@@ -3,8 +3,8 @@
 pub(crate) mod store;
 
 pub(crate) use store::{
-    ProfileCommandError, ProfileLoadError, ProfileMutationError, ProfileStore, SetTipRecipient,
-    StoredTipRecipientSetting, StoredUserProfile, TipRecipientProjection, UpdateProfile,
+    ProfileCommandError, ProfileLoadError, SetTipRecipient, StoredTipRecipientSetting,
+    StoredUserProfile, TipRecipientProjection, UpdateProfile,
 };
 
 use maincopy_shared::profile::ProfileVersion;

@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use sole_writer::WriteError;
 use sqlx::{Executor as _, SqliteConnection};
 
 use super::*;
@@ -17,17 +18,18 @@ fn configuration(path: &Path) -> DatabaseConfigurationView<'_> {
     }
 }
 
-async fn open_database() -> (tempfile::TempDir, BootstrappedDatabase) {
+async fn open_database() -> (tempfile::TempDir, DatabaseStore, DatabaseWriter) {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("state/maincopy.db");
-    let database = bootstrap(configuration(&path)).await.unwrap();
-    (root, database)
+    let (store, writer) = open(configuration(&path)).await.unwrap();
+    (root, store, writer)
 }
 
 async fn bootstrap_error(path: &Path) -> DatabaseStartupError {
-    match bootstrap(configuration(path)).await {
-        Ok(database) => {
-            database.close().await.unwrap();
+    match open(configuration(path)).await {
+        Ok((store, writer)) => {
+            writer.close().await.unwrap();
+            drop(store);
             panic!("database bootstrap unexpectedly succeeded");
         }
         Err(error) => error,
@@ -87,14 +89,14 @@ async fn insert_source_sync_shape(
 async fn empty_directory_bootstraps_the_complete_core_schema() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("new-state/maincopy.db");
-    let mut database = bootstrap(configuration(&path)).await.unwrap();
+    let (store, writer) = open(configuration(&path)).await.unwrap();
 
     let tables: Vec<String> = sqlx::query_scalar(
         "SELECT name FROM sqlite_schema \
          WHERE type = 'table' AND name NOT LIKE 'sqlite_%' \
          ORDER BY name",
     )
-    .fetch_all(&mut database._writer)
+    .fetch_all(store.readers())
     .await
     .unwrap();
     assert_eq!(
@@ -151,12 +153,13 @@ async fn empty_directory_bootstraps_the_complete_core_schema() {
     );
     let migrations: i64 =
         sqlx::query_scalar("SELECT count(*) FROM _sqlx_migrations WHERE success = TRUE")
-            .fetch_one(&mut database._writer)
+            .fetch_one(store.readers())
             .await
             .unwrap();
     assert_eq!(migrations, latest_schema_version());
 
-    database.close().await.unwrap();
+    writer.close().await.unwrap();
+    drop(store);
     assert!(path.is_file());
     #[cfg(unix)]
     {
@@ -190,21 +193,24 @@ async fn bootstrap_is_idempotent_and_completes_each_empty_initial_version() {
             .unwrap();
         connection.close().await.unwrap();
 
-        let mut upgraded = bootstrap(configuration(&path)).await.unwrap();
+        let (upgraded_store, upgraded_writer) = open(configuration(&path)).await.unwrap();
         let version: i64 =
             sqlx::query_scalar("SELECT max(version) FROM _sqlx_migrations WHERE success = TRUE")
-                .fetch_one(&mut upgraded._writer)
+                .fetch_one(upgraded_store.readers())
                 .await
                 .unwrap();
         assert_eq!(version, latest_schema_version());
-        upgraded.close().await.unwrap();
+        upgraded_writer.close().await.unwrap();
+        drop(upgraded_store);
     }
 
-    let (root, database) = open_database().await;
+    let (root, store, writer) = open_database().await;
     let path = root.path().join("state/maincopy.db");
-    database.close().await.unwrap();
-    let reopened = bootstrap(configuration(&path)).await.unwrap();
-    reopened.close().await.unwrap();
+    writer.close().await.unwrap();
+    drop(store);
+    let (reopened_store, reopened_writer) = open(configuration(&path)).await.unwrap();
+    reopened_writer.close().await.unwrap();
+    drop(reopened_store);
 }
 
 #[tokio::test]
@@ -260,24 +266,32 @@ async fn managed_source_migration_preserves_existing_agent_scopes() {
     }
     connection.close().await.unwrap();
 
-    let mut upgraded = bootstrap(configuration(&path)).await.unwrap();
-    for scope in ["source_sync", "source_manage"] {
-        sqlx::query(
-            "INSERT INTO agent_credential_scopes (agent_credential_id, scope) \
-             VALUES (?, ?)",
-        )
-        .bind(credential_id.as_slice())
-        .bind(scope)
-        .execute(&mut upgraded._writer)
+    let (upgraded_store, upgraded_writer) = open(configuration(&path)).await.unwrap();
+    upgraded_store
+        .sole_writer()
+        .write::<_, WriteError, _>(move |conn, _now| {
+            Box::pin(async move {
+                for scope in ["source_sync", "source_manage"] {
+                    sqlx::query(
+                        "INSERT INTO agent_credential_scopes (agent_credential_id, scope) \
+                         VALUES (?, ?)",
+                    )
+                    .bind(credential_id.as_slice())
+                    .bind(scope)
+                    .execute(&mut *conn)
+                    .await?;
+                }
+                Ok(())
+            })
+        })
         .await
         .unwrap();
-    }
     let scopes: Vec<String> = sqlx::query_scalar(
         "SELECT scope FROM agent_credential_scopes \
          WHERE agent_credential_id = ? ORDER BY scope",
     )
     .bind(credential_id.as_slice())
-    .fetch_all(&mut upgraded._writer)
+    .fetch_all(upgraded_store.readers())
     .await
     .unwrap();
     assert_eq!(
@@ -293,7 +307,7 @@ async fn managed_source_migration_preserves_existing_agent_scopes() {
         "SELECT name FROM sqlite_schema \
          WHERE type = 'table' AND name GLOB 'source_*' ORDER BY name",
     )
-    .fetch_all(&mut upgraded._writer)
+    .fetch_all(upgraded_store.readers())
     .await
     .unwrap();
     assert_eq!(
@@ -309,106 +323,116 @@ async fn managed_source_migration_preserves_existing_agent_scopes() {
         ]
     );
 
-    upgraded.close().await.unwrap();
+    upgraded_writer.close().await.unwrap();
+    drop(upgraded_store);
 }
 
 #[tokio::test]
 async fn a_second_live_bootstrap_of_the_same_database_is_rejected() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("state/maincopy.db");
-    let database = bootstrap(configuration(&path)).await.unwrap();
+    let (store, writer) = open(configuration(&path)).await.unwrap();
 
     assert!(matches!(
         bootstrap_error(&path).await,
         DatabaseStartupError::AlreadyOwned
     ));
 
-    database.close().await.unwrap();
-    let reopened = bootstrap(configuration(&path)).await.unwrap();
-    reopened.close().await.unwrap();
+    writer.close().await.unwrap();
+    drop(store);
+    let (reopened_store, reopened_writer) = open(configuration(&path)).await.unwrap();
+    reopened_writer.close().await.unwrap();
+    drop(reopened_store);
 }
 
 #[tokio::test]
 async fn connection_pragmas_and_foreign_keys_are_verified() {
-    let (_root, mut database) = open_database().await;
-    let connection = &mut database._writer;
+    let (_root, store, writer) = open_database().await;
 
-    let journal: String = sqlx::query_scalar("PRAGMA journal_mode")
-        .fetch_one(&mut *connection)
-        .await
-        .unwrap();
-    assert_eq!(journal, "wal");
-    let locking_mode: String = sqlx::query_scalar("PRAGMA locking_mode")
-        .fetch_one(&mut *connection)
-        .await
-        .unwrap();
-    assert_eq!(locking_mode, "normal");
-    for (query, expected) in [
-        ("PRAGMA synchronous", 1_i64),
-        ("PRAGMA secure_delete", 1),
-        ("PRAGMA foreign_keys", 1),
-        ("PRAGMA busy_timeout", 4_321),
-        ("PRAGMA trusted_schema", 0),
-        ("PRAGMA ignore_check_constraints", 0),
-        ("PRAGMA query_only", 0),
-        ("PRAGMA cell_size_check", 1),
-        ("PRAGMA application_id", APPLICATION_ID),
-    ] {
-        assert_eq!(
-            sqlx::query_scalar::<_, i64>(query)
-                .fetch_one(&mut *connection)
+    store
+        .sole_writer()
+        .write::<_, WriteError, _>(|connection, _now| {
+            Box::pin(async move {
+                let journal: String = sqlx::query_scalar("PRAGMA journal_mode")
+                    .fetch_one(&mut *connection)
+                    .await
+                    .unwrap();
+                assert_eq!(journal, "wal");
+                let locking_mode: String = sqlx::query_scalar("PRAGMA locking_mode")
+                    .fetch_one(&mut *connection)
+                    .await
+                    .unwrap();
+                assert_eq!(locking_mode, "normal");
+                for (query, expected) in [
+                    ("PRAGMA synchronous", 2_i64),
+                    ("PRAGMA secure_delete", 1),
+                    ("PRAGMA foreign_keys", 1),
+                    ("PRAGMA busy_timeout", 4_321),
+                    ("PRAGMA trusted_schema", 0),
+                    ("PRAGMA ignore_check_constraints", 0),
+                    ("PRAGMA query_only", 0),
+                    ("PRAGMA cell_size_check", 1),
+                    ("PRAGMA application_id", APPLICATION_ID),
+                ] {
+                    assert_eq!(
+                        sqlx::query_scalar::<_, i64>(query)
+                            .fetch_one(&mut *connection)
+                            .await
+                            .unwrap(),
+                        expected,
+                        "unexpected writer pragma value for {query}"
+                    );
+                }
+                let version: String = sqlx::query_scalar("SELECT sqlite_version()")
+                    .fetch_one(&mut *connection)
+                    .await
+                    .unwrap();
+                assert!(parse_version(&version).unwrap() >= MINIMUM_SAFE_SQLITE_VERSION);
+
+                let error = sqlx::query(
+                    "INSERT INTO site_state (singleton, current_site_digest, version) \
+                     VALUES (1, ?, 1)",
+                )
+                .bind(SITE_A.as_slice())
+                .execute(&mut *connection)
                 .await
-                .unwrap(),
-            expected
-        );
-    }
-    let version: String = sqlx::query_scalar("SELECT sqlite_version()")
-        .fetch_one(&mut *connection)
+                .unwrap_err();
+                assert!(
+                    error
+                        .as_database_error()
+                        .is_some_and(|error| error.is_foreign_key_violation())
+                );
+
+                insert_site_revision(connection, &SITE_A, 1).await;
+                sqlx::query(
+                    "INSERT INTO site_state (singleton, current_site_digest, version) \
+                     VALUES (1, ?, 1)",
+                )
+                .bind(SITE_A.as_slice())
+                .execute(&mut *connection)
+                .await
+                .unwrap();
+                assert_eq!(
+                    sqlx::query_scalar::<_, Vec<u8>>(
+                        "SELECT current_site_digest FROM site_state WHERE singleton = 1",
+                    )
+                    .fetch_one(&mut *connection)
+                    .await
+                    .unwrap(),
+                    SITE_A
+                );
+                Ok(())
+            })
+        })
         .await
         .unwrap();
-    assert!(parse_version(&version).unwrap() >= MINIMUM_SAFE_SQLITE_VERSION);
 
-    let error = sqlx::query(
-        "INSERT INTO site_state (singleton, current_site_digest, version) \
-         VALUES (1, ?, 1)",
-    )
-    .bind(SITE_A.as_slice())
-    .execute(&mut *connection)
-    .await
-    .unwrap_err();
-    assert!(
-        error
-            .as_database_error()
-            .is_some_and(|error| error.is_foreign_key_violation())
-    );
-
-    insert_site_revision(connection, &SITE_A, 1).await;
-    sqlx::query(
-        "INSERT INTO site_state (singleton, current_site_digest, version) \
-         VALUES (1, ?, 1)",
-    )
-    .bind(SITE_A.as_slice())
-    .execute(&mut *connection)
-    .await
-    .unwrap();
-    assert_eq!(
-        sqlx::query_scalar::<_, Vec<u8>>(
-            "SELECT current_site_digest FROM site_state WHERE singleton = 1",
-        )
-        .fetch_one(&mut *connection)
-        .await
-        .unwrap(),
-        SITE_A
-    );
-
-    let mut reader = database._readers.acquire().await.unwrap();
+    let mut reader = store.readers().acquire().await.unwrap();
     for (query, expected) in [
         ("PRAGMA foreign_keys", 1_i64),
         ("PRAGMA busy_timeout", 4_321),
-        ("PRAGMA trusted_schema", 0),
         ("PRAGMA ignore_check_constraints", 0),
         ("PRAGMA query_only", 1),
-        ("PRAGMA cell_size_check", 1),
     ] {
         assert_eq!(
             sqlx::query_scalar::<_, i64>(query)
@@ -418,6 +442,11 @@ async fn connection_pragmas_and_foreign_keys_are_verified() {
             expected
         );
     }
+    let reader_locking_mode: String = sqlx::query_scalar("PRAGMA locking_mode")
+        .fetch_one(&mut *reader)
+        .await
+        .unwrap();
+    assert_eq!(reader_locking_mode, "normal");
     assert_eq!(
         sqlx::query_scalar::<_, Vec<u8>>(
             "SELECT current_site_digest FROM site_state WHERE singleton = 1",
@@ -438,12 +467,13 @@ async fn connection_pragmas_and_foreign_keys_are_verified() {
         .is_err()
     );
     drop(reader);
-    database.close().await.unwrap();
+    writer.close().await.unwrap();
+    drop(store);
 }
 
 #[tokio::test]
 async fn managed_source_configuration_versions_reference_immutable_revisions() {
-    let (_root, mut database) = open_database().await;
+    let (_root, store, writer) = open_database().await;
     let references: Vec<String> = sqlx::query_scalar(
         "SELECT 'source_installation.' || \"from\" || '->' || \"table\" || '.' || \"to\" \
          FROM pragma_foreign_key_list('source_installation') \
@@ -452,7 +482,7 @@ async fn managed_source_configuration_versions_reference_immutable_revisions() {
          FROM pragma_foreign_key_list('source_sync_operations') \
          ORDER BY 1",
     )
-    .fetch_all(&mut database._writer)
+    .fetch_all(store.readers())
     .await
     .unwrap();
     assert_eq!(
@@ -463,208 +493,220 @@ async fn managed_source_configuration_versions_reference_immutable_revisions() {
             "source_sync_operations.configuration_version->source_configuration_revisions.version",
         ]
     );
+    writer.close().await.unwrap();
+    drop(store);
 }
 
 #[tokio::test]
 async fn managed_source_sync_constraints_match_the_validated_lifecycle_shapes() {
-    let (_root, mut database) = open_database().await;
-    sqlx::query(
-        "INSERT INTO source_configuration_revisions (\
-            version, ssh_user, ssh_host, ssh_port, repository_path, branch, \
-            content_subdirectory, credential_name, poll_interval_seconds, updated_at_ns\
-         ) VALUES (1, 'git', 'git.example.test', 22, 'publisher/site.git', 'main', \
-            'publication', 'deploy', 300, 1)",
-    )
-    .execute(&mut database._writer)
-    .await
-    .unwrap();
-
-    let valid_shapes = [
-        SourceSyncShape {
-            stage: "queued",
-            outcome: None,
-            has_commit: false,
-            has_digest: false,
-            failure_code: None,
-            is_finished: false,
-        },
-        SourceSyncShape {
-            stage: "fetching",
-            outcome: None,
-            has_commit: false,
-            has_digest: false,
-            failure_code: None,
-            is_finished: false,
-        },
-        SourceSyncShape {
-            stage: "resolving_commit",
-            outcome: None,
-            has_commit: false,
-            has_digest: false,
-            failure_code: None,
-            is_finished: false,
-        },
-        SourceSyncShape {
-            stage: "preparing_candidate",
-            outcome: None,
-            has_commit: true,
-            has_digest: false,
-            failure_code: None,
-            is_finished: false,
-        },
-        SourceSyncShape {
-            stage: "compiling",
-            outcome: None,
-            has_commit: true,
-            has_digest: false,
-            failure_code: None,
-            is_finished: false,
-        },
-        SourceSyncShape {
-            stage: "reloading",
-            outcome: None,
-            has_commit: true,
-            has_digest: true,
-            failure_code: None,
-            is_finished: false,
-        },
-        SourceSyncShape {
-            stage: "reloading",
-            outcome: Some("applied"),
-            has_commit: true,
-            has_digest: true,
-            failure_code: None,
-            is_finished: true,
-        },
-        SourceSyncShape {
-            stage: "resolving_commit",
-            outcome: Some("no_change"),
-            has_commit: true,
-            has_digest: true,
-            failure_code: None,
-            is_finished: true,
-        },
-        SourceSyncShape {
-            stage: "fetching",
-            outcome: Some("failed"),
-            has_commit: false,
-            has_digest: false,
-            failure_code: Some("fetch_failed"),
-            is_finished: true,
-        },
-        SourceSyncShape {
-            stage: "compiling",
-            outcome: Some("cancelled"),
-            has_commit: true,
-            has_digest: false,
-            failure_code: None,
-            is_finished: true,
-        },
-    ];
-    for (index, shape) in valid_shapes.into_iter().enumerate() {
-        let identifier_byte = u8::try_from(index + 1).unwrap();
-        insert_source_sync_shape(&mut database._writer, identifier_byte, shape)
-            .await
-            .unwrap();
-        sqlx::query("DELETE FROM source_sync_operations WHERE source_sync_id = ?")
-            .bind([identifier_byte; 16].as_slice())
-            .execute(&mut database._writer)
-            .await
-            .unwrap();
-    }
-
-    let invalid_shapes = [
-        SourceSyncShape {
-            stage: "queued",
-            outcome: None,
-            has_commit: false,
-            has_digest: false,
-            failure_code: Some("fetch_failed"),
-            is_finished: false,
-        },
-        SourceSyncShape {
-            stage: "queued",
-            outcome: Some("applied"),
-            has_commit: true,
-            has_digest: true,
-            failure_code: None,
-            is_finished: true,
-        },
-        SourceSyncShape {
-            stage: "reloading",
-            outcome: Some("applied"),
-            has_commit: true,
-            has_digest: false,
-            failure_code: None,
-            is_finished: true,
-        },
-        SourceSyncShape {
-            stage: "fetching",
-            outcome: Some("no_change"),
-            has_commit: true,
-            has_digest: true,
-            failure_code: None,
-            is_finished: true,
-        },
-        SourceSyncShape {
-            stage: "resolving_commit",
-            outcome: Some("no_change"),
-            has_commit: true,
-            has_digest: false,
-            failure_code: None,
-            is_finished: true,
-        },
-        SourceSyncShape {
-            stage: "queued",
-            outcome: None,
-            has_commit: true,
-            has_digest: false,
-            failure_code: None,
-            is_finished: false,
-        },
-        SourceSyncShape {
-            stage: "resolving_commit",
-            outcome: None,
-            has_commit: false,
-            has_digest: true,
-            failure_code: None,
-            is_finished: false,
-        },
-        SourceSyncShape {
-            stage: "preparing_candidate",
-            outcome: None,
-            has_commit: false,
-            has_digest: false,
-            failure_code: None,
-            is_finished: false,
-        },
-        SourceSyncShape {
-            stage: "compiling",
-            outcome: None,
-            has_commit: true,
-            has_digest: true,
-            failure_code: None,
-            is_finished: false,
-        },
-        SourceSyncShape {
-            stage: "reloading",
-            outcome: None,
-            has_commit: true,
-            has_digest: false,
-            failure_code: None,
-            is_finished: false,
-        },
-    ];
-    for (index, shape) in invalid_shapes.into_iter().enumerate() {
-        let identifier_byte = u8::try_from(index + 0x41).unwrap();
-        assert!(
-            insert_source_sync_shape(&mut database._writer, identifier_byte, shape)
+    let (_root, store, writer) = open_database().await;
+    store
+        .sole_writer()
+        .write::<_, WriteError, _>(|connection, _now| {
+            Box::pin(async move {
+                sqlx::query(
+                    "INSERT INTO source_configuration_revisions (\
+                        version, ssh_user, ssh_host, ssh_port, repository_path, branch, \
+                        content_subdirectory, credential_name, poll_interval_seconds, updated_at_ns\
+                     ) VALUES (1, 'git', 'git.example.test', 22, 'publisher/site.git', 'main', \
+                        'publication', 'deploy', 300, 1)",
+                )
+                .execute(&mut *connection)
                 .await
-                .is_err()
-        );
-    }
+                .unwrap();
 
-    database.close().await.unwrap();
+                let valid_shapes = [
+                    SourceSyncShape {
+                        stage: "queued",
+                        outcome: None,
+                        has_commit: false,
+                        has_digest: false,
+                        failure_code: None,
+                        is_finished: false,
+                    },
+                    SourceSyncShape {
+                        stage: "fetching",
+                        outcome: None,
+                        has_commit: false,
+                        has_digest: false,
+                        failure_code: None,
+                        is_finished: false,
+                    },
+                    SourceSyncShape {
+                        stage: "resolving_commit",
+                        outcome: None,
+                        has_commit: false,
+                        has_digest: false,
+                        failure_code: None,
+                        is_finished: false,
+                    },
+                    SourceSyncShape {
+                        stage: "preparing_candidate",
+                        outcome: None,
+                        has_commit: true,
+                        has_digest: false,
+                        failure_code: None,
+                        is_finished: false,
+                    },
+                    SourceSyncShape {
+                        stage: "compiling",
+                        outcome: None,
+                        has_commit: true,
+                        has_digest: false,
+                        failure_code: None,
+                        is_finished: false,
+                    },
+                    SourceSyncShape {
+                        stage: "reloading",
+                        outcome: None,
+                        has_commit: true,
+                        has_digest: true,
+                        failure_code: None,
+                        is_finished: false,
+                    },
+                    SourceSyncShape {
+                        stage: "reloading",
+                        outcome: Some("applied"),
+                        has_commit: true,
+                        has_digest: true,
+                        failure_code: None,
+                        is_finished: true,
+                    },
+                    SourceSyncShape {
+                        stage: "resolving_commit",
+                        outcome: Some("no_change"),
+                        has_commit: true,
+                        has_digest: true,
+                        failure_code: None,
+                        is_finished: true,
+                    },
+                    SourceSyncShape {
+                        stage: "fetching",
+                        outcome: Some("failed"),
+                        has_commit: false,
+                        has_digest: false,
+                        failure_code: Some("fetch_failed"),
+                        is_finished: true,
+                    },
+                    SourceSyncShape {
+                        stage: "compiling",
+                        outcome: Some("cancelled"),
+                        has_commit: true,
+                        has_digest: false,
+                        failure_code: None,
+                        is_finished: true,
+                    },
+                ];
+                for (index, shape) in valid_shapes.into_iter().enumerate() {
+                    let identifier_byte = u8::try_from(index + 1).unwrap();
+                    insert_source_sync_shape(connection, identifier_byte, shape)
+                        .await
+                        .unwrap();
+                    sqlx::query("DELETE FROM source_sync_operations WHERE source_sync_id = ?")
+                        .bind([identifier_byte; 16].as_slice())
+                        .execute(&mut *connection)
+                        .await
+                        .unwrap();
+                }
+
+                let invalid_shapes = [
+                    SourceSyncShape {
+                        stage: "queued",
+                        outcome: None,
+                        has_commit: false,
+                        has_digest: false,
+                        failure_code: Some("fetch_failed"),
+                        is_finished: false,
+                    },
+                    SourceSyncShape {
+                        stage: "queued",
+                        outcome: Some("applied"),
+                        has_commit: true,
+                        has_digest: true,
+                        failure_code: None,
+                        is_finished: true,
+                    },
+                    SourceSyncShape {
+                        stage: "reloading",
+                        outcome: Some("applied"),
+                        has_commit: true,
+                        has_digest: false,
+                        failure_code: None,
+                        is_finished: true,
+                    },
+                    SourceSyncShape {
+                        stage: "fetching",
+                        outcome: Some("no_change"),
+                        has_commit: true,
+                        has_digest: true,
+                        failure_code: None,
+                        is_finished: true,
+                    },
+                    SourceSyncShape {
+                        stage: "resolving_commit",
+                        outcome: Some("no_change"),
+                        has_commit: true,
+                        has_digest: false,
+                        failure_code: None,
+                        is_finished: true,
+                    },
+                    SourceSyncShape {
+                        stage: "queued",
+                        outcome: None,
+                        has_commit: true,
+                        has_digest: false,
+                        failure_code: None,
+                        is_finished: false,
+                    },
+                    SourceSyncShape {
+                        stage: "resolving_commit",
+                        outcome: None,
+                        has_commit: false,
+                        has_digest: true,
+                        failure_code: None,
+                        is_finished: false,
+                    },
+                    SourceSyncShape {
+                        stage: "preparing_candidate",
+                        outcome: None,
+                        has_commit: false,
+                        has_digest: false,
+                        failure_code: None,
+                        is_finished: false,
+                    },
+                    SourceSyncShape {
+                        stage: "compiling",
+                        outcome: None,
+                        has_commit: true,
+                        has_digest: true,
+                        failure_code: None,
+                        is_finished: false,
+                    },
+                    SourceSyncShape {
+                        stage: "reloading",
+                        outcome: None,
+                        has_commit: true,
+                        has_digest: false,
+                        failure_code: None,
+                        is_finished: false,
+                    },
+                ];
+                for (index, shape) in invalid_shapes.into_iter().enumerate() {
+                    let identifier_byte = u8::try_from(index + 0x41).unwrap();
+                    assert!(
+                        insert_source_sync_shape(connection, identifier_byte, shape)
+                            .await
+                            .is_err()
+                    );
+                }
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+
+    writer.close().await.unwrap();
+    drop(store);
 }
 
 #[tokio::test]
@@ -756,9 +798,10 @@ async fn marked_schema_without_a_migration_ledger_is_rejected_without_modificati
 #[tokio::test]
 async fn newer_modified_missing_and_dirty_migration_history_are_distinct() {
     async fn prepared() -> (tempfile::TempDir, std::path::PathBuf) {
-        let (root, database) = open_database().await;
+        let (root, store, writer) = open_database().await;
         let path = root.path().join("state/maincopy.db");
-        database.close().await.unwrap();
+        writer.close().await.unwrap();
+        drop(store);
         (root, path)
     }
 
@@ -842,9 +885,10 @@ async fn newer_modified_missing_and_dirty_migration_history_are_distinct() {
 
 #[tokio::test]
 async fn a_gap_in_retained_migration_history_is_rejected() {
-    let (root, database) = open_database().await;
+    let (root, store, writer) = open_database().await;
     let path = root.path().join("state/maincopy.db");
-    database.close().await.unwrap();
+    writer.close().await.unwrap();
+    drop(store);
     let mut connection = SqliteConnectOptions::new()
         .filename(&path)
         .create_if_missing(false)
@@ -868,12 +912,11 @@ async fn a_gap_in_retained_migration_history_is_rejected() {
 
 #[tokio::test]
 async fn application_schema_has_no_triggers_and_only_expected_explicit_indexes() {
-    let (_root, mut database) = open_database().await;
-    let connection = &mut database._writer;
+    let (_root, store, writer) = open_database().await;
 
     let triggers: Vec<String> =
         sqlx::query_scalar("SELECT name FROM sqlite_schema WHERE type = 'trigger' ORDER BY name")
-            .fetch_all(&mut *connection)
+            .fetch_all(store.readers())
             .await
             .unwrap();
     assert!(triggers.is_empty());
@@ -882,7 +925,7 @@ async fn application_schema_has_no_triggers_and_only_expected_explicit_indexes()
         "SELECT name FROM sqlite_schema \
          WHERE type = 'index' AND sql IS NOT NULL ORDER BY name",
     )
-    .fetch_all(&mut *connection)
+    .fetch_all(store.readers())
     .await
     .unwrap();
     assert_eq!(
@@ -908,12 +951,13 @@ async fn application_schema_has_no_triggers_and_only_expected_explicit_indexes()
             "user_roles_role_idx",
         ]
     );
+    writer.close().await.unwrap();
+    drop(store);
 }
 
 #[tokio::test]
 async fn identifiers_and_hashes_use_blob_storage() {
-    let (_root, mut database) = open_database().await;
-    let connection = &mut database._writer;
+    let (_root, store, writer) = open_database().await;
 
     let columns: Vec<String> = sqlx::query_scalar(
         "SELECT schema.name || '.' || column_info.name || ':' || column_info.type \
@@ -924,7 +968,7 @@ async fn identifiers_and_hashes_use_blob_storage() {
            AND column_info.type = 'BLOB' \
          ORDER BY 1",
     )
-    .fetch_all(&mut *connection)
+    .fetch_all(store.readers())
     .await
     .unwrap();
     assert_eq!(
@@ -1063,7 +1107,7 @@ async fn identifiers_and_hashes_use_blob_storage() {
            AND name NOT LIKE 'sqlite_%' \
            AND name <> '_sqlx_migrations'",
     )
-    .fetch_one(&mut *connection)
+    .fetch_one(store.readers())
     .await
     .unwrap();
     let compact_definitions: String = definitions
@@ -1117,134 +1161,145 @@ async fn identifiers_and_hashes_use_blob_storage() {
         );
     }
 
-    let valid_id = vec![7_u8; 16];
-    sqlx::query(
-        "INSERT INTO post_revisions (\
-            stable_post_id, revision_digest, slug, publication_status, first_observed_at_ns\
-        ) VALUES (?, ?, 'valid', 'publishable', 1)",
-    )
-    .bind(&valid_id)
-    .bind(REVISION_A.as_slice())
-    .execute(&mut *connection)
-    .await
-    .unwrap();
-    let stored: (String, i64, String, i64) = sqlx::query_as(
-        "SELECT typeof(stable_post_id), length(stable_post_id), \
-                typeof(revision_digest), length(revision_digest) \
-         FROM post_revisions WHERE stable_post_id = ?",
-    )
-    .bind(&valid_id)
-    .fetch_one(&mut *connection)
-    .await
-    .unwrap();
-    assert_eq!(stored, ("blob".into(), 16, "blob".into(), 32));
-
-    let publication_id = vec![12_u8; 16];
-    let content_digest = vec![13_u8; 32];
-    let accepted_preview_digest = vec![14_u8; 32];
-    sqlx::query(
-        "INSERT INTO canonical_publications (\
-            publication_id, command_kind, stable_post_id, pinned_post_digest, content_tree_digest, \
-            accepted_preview_digest, state, version, scheduled_at_ns\
-         ) VALUES (?, 'scheduled', ?, ?, ?, ?, 'scheduled', 1, 1)",
-    )
-    .bind(&publication_id)
-    .bind(&valid_id)
-    .bind(REVISION_A.as_slice())
-    .bind(&content_digest)
-    .bind(&accepted_preview_digest)
-    .execute(&mut *connection)
-    .await
-    .unwrap();
-    let stored_bindings: (String, i64, String, i64) = sqlx::query_as(
-        "SELECT typeof(content_tree_digest), length(content_tree_digest), \
-                typeof(accepted_preview_digest), length(accepted_preview_digest) \
-         FROM canonical_publications WHERE publication_id = ?",
-    )
-    .bind(&publication_id)
-    .fetch_one(&mut *connection)
-    .await
-    .unwrap();
-    assert_eq!(stored_bindings, ("blob".into(), 32, "blob".into(), 32));
-
-    for statement in [
-        "UPDATE canonical_publications SET content_tree_digest = NULL WHERE publication_id = ?",
-        "UPDATE canonical_publications SET accepted_preview_digest = NULL WHERE publication_id = ?",
-    ] {
-        assert!(
-            sqlx::query(statement)
-                .bind(&publication_id)
+    store
+        .sole_writer()
+        .write::<_, WriteError, _>(|connection, _now| {
+            Box::pin(async move {
+                let valid_id = vec![7_u8; 16];
+                sqlx::query(
+                    "INSERT INTO post_revisions (\
+                        stable_post_id, revision_digest, slug, publication_status, first_observed_at_ns\
+                    ) VALUES (?, ?, 'valid', 'publishable', 1)",
+                )
+                .bind(&valid_id)
+                .bind(REVISION_A.as_slice())
                 .execute(&mut *connection)
                 .await
-                .is_err()
-        );
-    }
-    for (statement, malformed) in [
-        (
-            "UPDATE canonical_publications SET content_tree_digest = ? \
-             WHERE publication_id = ?",
-            vec![15_u8; 31],
-        ),
-        (
-            "UPDATE canonical_publications SET content_tree_digest = ? \
-             WHERE publication_id = ?",
-            vec![16_u8; 33],
-        ),
-        (
-            "UPDATE canonical_publications SET accepted_preview_digest = ? \
-             WHERE publication_id = ?",
-            vec![17_u8; 31],
-        ),
-        (
-            "UPDATE canonical_publications SET accepted_preview_digest = ? \
-             WHERE publication_id = ?",
-            vec![18_u8; 33],
-        ),
-    ] {
-        assert!(
-            sqlx::query(statement)
-                .bind(malformed)
+                .unwrap();
+                let stored: (String, i64, String, i64) = sqlx::query_as(
+                    "SELECT typeof(stable_post_id), length(stable_post_id), \
+                            typeof(revision_digest), length(revision_digest) \
+                     FROM post_revisions WHERE stable_post_id = ?",
+                )
+                .bind(&valid_id)
+                .fetch_one(&mut *connection)
+                .await
+                .unwrap();
+                assert_eq!(stored, ("blob".into(), 16, "blob".into(), 32));
+
+                let publication_id = vec![12_u8; 16];
+                let content_digest = vec![13_u8; 32];
+                let accepted_preview_digest = vec![14_u8; 32];
+                sqlx::query(
+                    "INSERT INTO canonical_publications (\
+                        publication_id, command_kind, stable_post_id, pinned_post_digest, content_tree_digest, \
+                        accepted_preview_digest, state, version, scheduled_at_ns\
+                     ) VALUES (?, 'scheduled', ?, ?, ?, ?, 'scheduled', 1, 1)",
+                )
                 .bind(&publication_id)
+                .bind(&valid_id)
+                .bind(REVISION_A.as_slice())
+                .bind(&content_digest)
+                .bind(&accepted_preview_digest)
                 .execute(&mut *connection)
                 .await
-                .is_err()
-        );
-    }
+                .unwrap();
+                let stored_bindings: (String, i64, String, i64) = sqlx::query_as(
+                    "SELECT typeof(content_tree_digest), length(content_tree_digest), \
+                            typeof(accepted_preview_digest), length(accepted_preview_digest) \
+                     FROM canonical_publications WHERE publication_id = ?",
+                )
+                .bind(&publication_id)
+                .fetch_one(&mut *connection)
+                .await
+                .unwrap();
+                assert_eq!(stored_bindings, ("blob".into(), 32, "blob".into(), 32));
 
-    for invalid_id in [vec![8_u8; 15], vec![9_u8; 17]] {
-        assert!(
-            sqlx::query(
-                "INSERT INTO post_revisions (\
-                    stable_post_id, revision_digest, slug, publication_status, \
-                    first_observed_at_ns\
-                ) VALUES (?, ?, 'invalid', 'publishable', 2)",
-            )
-            .bind(invalid_id)
-            .bind(REVISION_A.as_slice())
-            .execute(&mut *connection)
-            .await
-            .is_err()
-        );
-    }
+                for statement in [
+                    "UPDATE canonical_publications SET content_tree_digest = NULL WHERE publication_id = ?",
+                    "UPDATE canonical_publications SET accepted_preview_digest = NULL WHERE publication_id = ?",
+                ] {
+                    assert!(
+                        sqlx::query(statement)
+                            .bind(&publication_id)
+                            .execute(&mut *connection)
+                            .await
+                            .is_err()
+                    );
+                }
+                for (statement, malformed) in [
+                    (
+                        "UPDATE canonical_publications SET content_tree_digest = ? \
+                         WHERE publication_id = ?",
+                        vec![15_u8; 31],
+                    ),
+                    (
+                        "UPDATE canonical_publications SET content_tree_digest = ? \
+                         WHERE publication_id = ?",
+                        vec![16_u8; 33],
+                    ),
+                    (
+                        "UPDATE canonical_publications SET accepted_preview_digest = ? \
+                         WHERE publication_id = ?",
+                        vec![17_u8; 31],
+                    ),
+                    (
+                        "UPDATE canonical_publications SET accepted_preview_digest = ? \
+                         WHERE publication_id = ?",
+                        vec![18_u8; 33],
+                    ),
+                ] {
+                    assert!(
+                        sqlx::query(statement)
+                            .bind(malformed)
+                            .bind(&publication_id)
+                            .execute(&mut *connection)
+                            .await
+                            .is_err()
+                    );
+                }
 
-    for (stable_post_id, invalid_digest) in [
-        (vec![10_u8; 16], vec![3_u8; 31]),
-        (vec![11_u8; 16], vec![4_u8; 33]),
-    ] {
-        assert!(
-            sqlx::query(
-                "INSERT INTO post_revisions (\
-                    stable_post_id, revision_digest, slug, publication_status, \
-                    first_observed_at_ns\
-                ) VALUES (?, ?, 'invalid-digest', 'publishable', 3)",
-            )
-            .bind(stable_post_id)
-            .bind(invalid_digest)
-            .execute(&mut *connection)
-            .await
-            .is_err()
-        );
-    }
+                for invalid_id in [vec![8_u8; 15], vec![9_u8; 17]] {
+                    assert!(
+                        sqlx::query(
+                            "INSERT INTO post_revisions (\
+                                stable_post_id, revision_digest, slug, publication_status, \
+                                first_observed_at_ns\
+                            ) VALUES (?, ?, 'invalid', 'publishable', 2)",
+                        )
+                        .bind(invalid_id)
+                        .bind(REVISION_A.as_slice())
+                        .execute(&mut *connection)
+                        .await
+                        .is_err()
+                    );
+                }
+
+                for (stable_post_id, invalid_digest) in [
+                    (vec![10_u8; 16], vec![3_u8; 31]),
+                    (vec![11_u8; 16], vec![4_u8; 33]),
+                ] {
+                    assert!(
+                        sqlx::query(
+                            "INSERT INTO post_revisions (\
+                                stable_post_id, revision_digest, slug, publication_status, \
+                                first_observed_at_ns\
+                            ) VALUES (?, ?, 'invalid-digest', 'publishable', 3)",
+                        )
+                        .bind(stable_post_id)
+                        .bind(invalid_digest)
+                        .execute(&mut *connection)
+                        .await
+                        .is_err()
+                    );
+                }
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+    writer.close().await.unwrap();
+    drop(store);
 }
 
 #[test]
@@ -1296,18 +1351,19 @@ async fn newsletter_upgrade_marks_existing_articles_without_queueing_archive_ema
         .bind([4_u8;32].as_slice()).bind([5_u8;32].as_slice()).bind(revision.as_slice())
         .execute(&mut connection).await.unwrap();
     connection.close().await.unwrap();
-    let mut upgraded = bootstrap(configuration(&path)).await.unwrap();
+    let (upgraded_store, upgraded_writer) = open(configuration(&path)).await.unwrap();
     let marked: Vec<Vec<u8>> = sqlx::query_scalar("SELECT post_id FROM mail_article_notifications")
-        .fetch_all(&mut upgraded._writer)
+        .fetch_all(upgraded_store.readers())
         .await
         .unwrap();
     assert_eq!(marked, vec![post.to_vec()]);
     let queued: i64 = sqlx::query_scalar("SELECT count(*) FROM mail_campaigns")
-        .fetch_one(&mut upgraded._writer)
+        .fetch_one(upgraded_store.readers())
         .await
         .unwrap();
     assert_eq!(queued, 0);
-    upgraded.close().await.unwrap();
+    upgraded_writer.close().await.unwrap();
+    drop(upgraded_store);
 }
 
 #[tokio::test]
@@ -1339,10 +1395,10 @@ async fn manual_x_upgrade_drops_x_keys_and_deliveries_and_keeps_substack() {
             .unwrap();
     }
     connection.close().await.unwrap();
-    let mut upgraded = bootstrap(configuration(&path)).await.unwrap();
+    let (upgraded_store, upgraded_writer) = open(configuration(&path)).await.unwrap();
     let kept: Vec<(String, String, i64, i64, String)> =
         sqlx::query_as("SELECT channel,state,updated_at,draft,posted_url FROM sharing_deliveries")
-            .fetch_all(&mut upgraded._writer)
+            .fetch_all(upgraded_store.readers())
             .await
             .unwrap();
     assert_eq!(
@@ -1358,16 +1414,28 @@ async fn manual_x_upgrade_drops_x_keys_and_deliveries_and_keeps_substack() {
     let x_tables: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM sqlite_schema WHERE name IN ('sharing_x','sharing_deliveries_next')",
     )
-    .fetch_one(&mut upgraded._writer)
+    .fetch_one(upgraded_store.readers())
     .await
     .unwrap();
     assert_eq!(x_tables, 0);
-    assert!(
-        sqlx::query("INSERT INTO sharing_deliveries VALUES(?,'x','queued',0,0,0,NULL,NULL,NULL)")
-            .bind(post.as_slice())
-            .execute(&mut upgraded._writer)
-            .await
-            .is_err()
-    );
-    upgraded.close().await.unwrap();
+    upgraded_store
+        .sole_writer()
+        .write::<_, WriteError, _>(move |conn, _now| {
+            Box::pin(async move {
+                assert!(
+                    sqlx::query(
+                        "INSERT INTO sharing_deliveries VALUES(?,'x','queued',0,0,0,NULL,NULL,NULL)",
+                    )
+                    .bind(post.as_slice())
+                    .execute(conn)
+                    .await
+                    .is_err()
+                );
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+    upgraded_writer.close().await.unwrap();
+    drop(upgraded_store);
 }

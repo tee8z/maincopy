@@ -1,20 +1,14 @@
 //! Consent, delivery, and recipient attempts share the existing site transaction.
 
-use sqlx::{
-    FromRow as _, QueryBuilder, Row as _, Sqlite, SqlitePool, Transaction, sqlite::SqliteRow,
-};
+use sqlx::{FromRow as _, QueryBuilder, Row as _, SqliteConnection, SqlitePool, sqlite::SqliteRow};
 use subtle::ConstantTimeEq as _;
 use thiserror::Error;
 use time::OffsetDateTime;
-use tokio::sync::mpsc;
 use uuid::{Uuid, Variant, Version};
 
 use super::*;
 use crate::{
-    database::{
-        fingerprint::CommandFingerprintBuilder,
-        store::{DatabaseAdmissionError, Mutation, MutationSender},
-    },
+    database::fingerprint::CommandFingerprintBuilder,
     domain::auth::store::{
         AuthApplyError, AuthCommandError, append_success_audit, decode_audit_principal,
         require_fresh_browser_owner,
@@ -36,19 +30,8 @@ use crate::{
 const ENROLLMENTS: &str = "SELECT CASE WHEN length(enrollment_id)=16 THEN enrollment_id END AS enrollment_id,CASE WHEN length(generation)=16 THEN generation END AS generation,CASE WHEN length(mailbox_digest)=32 THEN mailbox_digest END AS mailbox_digest,CASE WHEN length(CAST(address AS BLOB))<=254 THEN address END AS address,CASE WHEN length(state)<=7 THEN state END AS state,CASE WHEN length(nonce_digest)=32 THEN nonce_digest END AS nonce_digest,nonce_expires_at,pending_expires_at,created_at,confirmed_at,confirmed_sequence,confirmation_requested_at,retire_at,(address IS NULL OR length(CAST(address AS BLOB))<=254) AND (mailbox_digest IS NULL OR length(mailbox_digest)=32) AND (nonce_digest IS NULL OR length(nonce_digest)=32) AS valid_widths FROM mail_enrollments";
 const ATTEMPTS: &str = "SELECT CASE WHEN length(mail_epoch)=16 THEN mail_epoch END AS mail_epoch,CASE WHEN length(feedback_source)=32 THEN feedback_source END AS feedback_source,CASE WHEN length(attempt_id)=16 THEN attempt_id END AS attempt_id,CASE WHEN length(attempt_fence)=16 THEN attempt_fence END AS attempt_fence,CASE WHEN length(enrollment_id)=16 THEN enrollment_id END AS enrollment_id,CASE WHEN length(generation)=16 THEN generation END AS generation,CASE WHEN length(campaign_id)=16 THEN campaign_id END AS campaign_id,CASE WHEN length(campaign_fence)=16 THEN campaign_fence END AS campaign_fence,CASE WHEN length(kind)<=12 THEN kind END AS kind,CASE WHEN length(outcome)<=9 THEN outcome END AS outcome,CASE WHEN length(recipient_binding)=32 THEN recipient_binding END AS recipient_binding,CASE WHEN length(configuration_binding)=32 THEN configuration_binding END AS configuration_binding,CASE WHEN length(CAST(provider_message_id AS BLOB))<=256 THEN provider_message_id END AS provider_message_id,instance_version,budget_day,created_at,admitted_at,finished_at,retire_at,retry_after,(provider_message_id IS NULL OR length(CAST(provider_message_id AS BLOB))<=256) AND (campaign_id IS NULL OR length(campaign_id)=16) AND (campaign_fence IS NULL OR length(campaign_fence)=16) AS valid_widths FROM mail_attempts";
 
-#[derive(Clone)]
-pub(crate) struct SubscriberStore {
-    readers: SqlitePool,
-    mutations: MutationSender,
-}
-
-#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
-pub(crate) enum SubscriberMutationError {
-    #[error(transparent)]
-    Admission(#[from] DatabaseAdmissionError),
-    #[error(transparent)]
-    Command(#[from] SubscriberCommandError),
-}
+#[derive(Clone, Default)]
+pub(crate) struct SubscriberSql;
 
 #[derive(Debug, Error)]
 pub(crate) enum SubscriberLoadError {
@@ -70,61 +53,43 @@ pub(crate) enum SubscriberApplyError {
     CorruptStoredState,
 }
 
-impl SubscriberStore {
-    pub(crate) fn new(readers: SqlitePool, mutations: mpsc::Sender<Mutation>) -> Self {
-        Self {
-            readers,
-            mutations: MutationSender::new(mutations),
-        }
-    }
-
-    pub(in crate::domain::mail) async fn mail_settings(
+impl SubscriberSql {
+    pub(crate) async fn mail_settings(
         &self,
+        readers: &SqlitePool,
     ) -> Result<Option<StoredMailSettings>, SubscriberLoadError> {
-        settings_store::load(&self.readers).await
+        settings_store::load(readers).await
     }
 
-    pub(in crate::domain::mail) async fn update_mail_settings(
+    pub(crate) async fn update_mail_settings(
         &self,
+        conn: &mut SqliteConnection,
         command: UpdateMailSettings,
-    ) -> Result<u64, SubscriberMutationError> {
-        self.mutations
-            .send(
-                |respond_to| Mutation::UpdateMailSettings {
-                    command,
-                    respond_to,
-                },
-                SubscriberCommandError::OutcomeUnknown,
-            )
-            .await
+        now: OffsetDateTime,
+    ) -> Result<u64, SubscriberApplyError> {
+        settings_store::update(conn, command, now).await
     }
 
     pub(crate) async fn initialize_controls(
         &self,
+        conn: &mut SqliteConnection,
         binding: [u8; 32],
-    ) -> Result<(), SubscriberMutationError> {
-        self.mutations
-            .send(
-                |respond_to| Mutation::InitializeMailControls {
-                    binding,
-                    respond_to,
-                },
-                SubscriberCommandError::OutcomeUnknown,
-            )
-            .await
+    ) -> Result<(), SubscriberApplyError> {
+        initialize_controls(conn, binding).await
     }
 
-    pub(crate) async fn pause(&self) -> Result<(), SubscriberMutationError> {
-        self.mutations
-            .send(
-                |respond_to| Mutation::PauseMailSubscribers { respond_to },
-                SubscriberCommandError::OutcomeUnknown,
-            )
-            .await
+    pub(crate) async fn pause(
+        &self,
+        conn: &mut SqliteConnection,
+    ) -> Result<(), SubscriberApplyError> {
+        pause(conn).await
     }
 
-    pub(crate) async fn status(&self) -> Result<SubscriberStatus, SubscriberLoadError> {
-        let (active,pending,addressed,retained):(i64,i64,i64,i64)=sqlx::query_as("SELECT COALESCE(SUM(state='active'),0),COALESCE(SUM(state='pending'),0),COALESCE(SUM(address IS NOT NULL),0),count(*) FROM mail_enrollments").fetch_one(&self.readers).await?;
+    pub(crate) async fn status(
+        &self,
+        readers: &SqlitePool,
+    ) -> Result<SubscriberStatus, SubscriberLoadError> {
+        let (active,pending,addressed,retained):(i64,i64,i64,i64)=sqlx::query_as("SELECT COALESCE(SUM(state='active'),0),COALESCE(SUM(state='pending'),0),COALESCE(SUM(address IS NOT NULL),0),count(*) FROM mail_enrollments").fetch_one(readers).await?;
         if retained > MAX_ENROLLMENTS
             || active < 0
             || pending < 0
@@ -145,7 +110,7 @@ impl SubscriberStore {
             addressed_enrollments: addressed as u64,
             retained_enrollments: retained as u64,
         };
-        let row = sqlx::query("SELECT control_version,mail_epoch,configuration_binding,length(configuration_binding) AS binding_bytes,mode,enrollment_sequence,last_feedback_ok_at,feedback_gap FROM mail_control_state WHERE singleton=1").fetch_optional(&self.readers).await?;
+        let row = sqlx::query("SELECT control_version,mail_epoch,configuration_binding,length(configuration_binding) AS binding_bytes,mode,enrollment_sequence,last_feedback_ok_at,feedback_gap FROM mail_control_state WHERE singleton=1").fetch_optional(readers).await?;
         if let Some(row) = row {
             let control = ControlStatusRow::from_row(&row)?;
             status.control_version = u64::try_from(control.control_version)
@@ -162,291 +127,185 @@ impl SubscriberStore {
 
     pub(crate) async fn set_policy(
         &self,
+        conn: &mut SqliteConnection,
         policy: SubscriberPolicy,
-    ) -> Result<(), SubscriberMutationError> {
-        self.mutations
-            .send(
-                |respond_to| Mutation::SetSubscriberPolicy { policy, respond_to },
-                SubscriberCommandError::OutcomeUnknown,
-            )
-            .await
+        now: OffsetDateTime,
+    ) -> Result<(), SubscriberApplyError> {
+        set_policy(conn, policy, now.unix_timestamp()).await
     }
 
     pub(crate) async fn record_feedback_health(
         &self,
+        conn: &mut SqliteConnection,
         binding: [u8; 32],
         health: FeedbackHealth,
-    ) -> Result<(), SubscriberMutationError> {
-        self.mutations
-            .send(
-                |respond_to| Mutation::RecordMailFeedbackHealth {
-                    binding,
-                    health,
-                    respond_to,
-                },
-                SubscriberCommandError::OutcomeUnknown,
-            )
-            .await
+        now: OffsetDateTime,
+    ) -> Result<(), SubscriberApplyError> {
+        record_feedback_health(conn, binding, health, now.unix_timestamp()).await
     }
 
     pub(crate) async fn record_feedback_integrity_failure(
         &self,
+        conn: &mut SqliteConnection,
         binding: [u8; 32],
-    ) -> Result<FeedbackHealth, SubscriberMutationError> {
-        self.mutations
-            .send(
-                |respond_to| Mutation::RecordMailFeedbackIntegrityFailure {
-                    binding,
-                    respond_to,
-                },
-                SubscriberCommandError::OutcomeUnknown,
-            )
-            .await
+    ) -> Result<FeedbackHealth, SubscriberApplyError> {
+        record_feedback_integrity_failure(conn, binding).await
     }
 
     pub(crate) async fn begin_feedback_run(
         &self,
+        conn: &mut SqliteConnection,
         command: BeginFeedbackRun,
-    ) -> Result<FeedbackRunAdmission, SubscriberMutationError> {
-        self.mutations
-            .send(
-                |respond_to| Mutation::BeginMailFeedbackRun {
-                    command,
-                    respond_to,
-                },
-                SubscriberCommandError::OutcomeUnknown,
-            )
-            .await
+        now: OffsetDateTime,
+    ) -> Result<FeedbackRunAdmission, SubscriberApplyError> {
+        begin_feedback_run(conn, command, now.unix_timestamp()).await
     }
+
     pub(crate) async fn record_feedback_observation(
         &self,
+        conn: &mut SqliteConnection,
         command: RecordFeedbackObservation,
-    ) -> Result<(), SubscriberMutationError> {
-        self.mutations
-            .send(
-                |respond_to| Mutation::RecordMailFeedbackObservation {
-                    command,
-                    respond_to,
-                },
-                SubscriberCommandError::OutcomeUnknown,
-            )
-            .await
+        now: OffsetDateTime,
+    ) -> Result<(), SubscriberApplyError> {
+        record_feedback_observation(conn, command, now.unix_timestamp()).await
     }
+
     pub(crate) async fn finish_feedback_run(
         &self,
+        conn: &mut SqliteConnection,
         configuration_binding: [u8; 32],
         run_id: Uuid,
-    ) -> Result<(), SubscriberMutationError> {
-        self.mutations
-            .send(
-                |respond_to| Mutation::FinishMailFeedbackRun {
-                    configuration_binding,
-                    run_id,
-                    respond_to,
-                },
-                SubscriberCommandError::OutcomeUnknown,
-            )
-            .await
+    ) -> Result<(), SubscriberApplyError> {
+        finish_feedback_run(conn, configuration_binding, run_id).await
     }
 
     pub(crate) async fn begin_feedback_poll(
         &self,
+        conn: &mut SqliteConnection,
         binding: [u8; 32],
         run_id: Uuid,
-    ) -> Result<FeedbackPollAdmission, SubscriberMutationError> {
-        self.mutations
-            .send(
-                |respond_to| Mutation::BeginMailFeedbackPoll {
-                    binding,
-                    run_id,
-                    respond_to,
-                },
-                SubscriberCommandError::OutcomeUnknown,
-            )
-            .await
+        now: OffsetDateTime,
+    ) -> Result<FeedbackPollAdmission, SubscriberApplyError> {
+        begin_feedback_poll(conn, binding, run_id, now.unix_timestamp()).await
     }
+
     pub(crate) async fn complete_feedback_poll(
         &self,
+        conn: &mut SqliteConnection,
         binding: [u8; 32],
         run_id: Uuid,
         poll_id: Uuid,
-    ) -> Result<(), SubscriberMutationError> {
-        self.mutations
-            .send(
-                |respond_to| Mutation::CompleteMailFeedbackPoll {
-                    binding,
-                    run_id,
-                    poll_id,
-                    respond_to,
-                },
-                SubscriberCommandError::OutcomeUnknown,
-            )
-            .await
+    ) -> Result<(), SubscriberApplyError> {
+        complete_feedback_poll(conn, binding, run_id, poll_id).await
     }
+
     pub(crate) async fn defer_feedback_poll(
         &self,
+        conn: &mut SqliteConnection,
         binding: [u8; 32],
         run_id: Uuid,
         poll_id: Uuid,
-    ) -> Result<(), SubscriberMutationError> {
-        self.mutations
-            .send(
-                |respond_to| Mutation::DeferMailFeedbackPoll {
-                    binding,
-                    run_id,
-                    poll_id,
-                    respond_to,
-                },
-                SubscriberCommandError::OutcomeUnknown,
-            )
-            .await
+    ) -> Result<(), SubscriberApplyError> {
+        defer_feedback_poll(conn, binding, run_id, poll_id).await
     }
+
     pub(crate) async fn reset_consent(
         &self,
+        conn: &mut SqliteConnection,
         command: ResetSubscriberConsent,
-    ) -> Result<ResetSubscriberConsentResult, SubscriberMutationError> {
-        self.mutations
-            .send(
-                |respond_to| Mutation::ResetMailSubscriberConsent {
-                    command,
-                    respond_to,
-                },
-                SubscriberCommandError::OutcomeUnknown,
-            )
-            .await
+        now: OffsetDateTime,
+    ) -> Result<ResetSubscriberConsentResult, SubscriberApplyError> {
+        reset_consent(conn, command, now).await
     }
 
     pub(crate) async fn request_enrollment(
         &self,
+        conn: &mut SqliteConnection,
         command: RequestEnrollment,
-    ) -> Result<EnrollmentRequestResult, SubscriberMutationError> {
-        self.mutations
-            .send(
-                |respond_to| Mutation::RequestMailEnrollment {
-                    command,
-                    respond_to,
-                },
-                SubscriberCommandError::OutcomeUnknown,
-            )
-            .await
+        now: OffsetDateTime,
+    ) -> Result<EnrollmentRequestResult, SubscriberApplyError> {
+        request_enrollment(conn, command, now.unix_timestamp()).await
     }
 
     pub(crate) async fn confirm(
         &self,
+        conn: &mut SqliteConnection,
         command: ConfirmEnrollment,
-    ) -> Result<ControlOutcome, SubscriberMutationError> {
-        self.mutations
-            .send(
-                |respond_to| Mutation::ConfirmMailEnrollment {
-                    command,
-                    respond_to,
-                },
-                SubscriberCommandError::OutcomeUnknown,
-            )
-            .await
+        now: OffsetDateTime,
+    ) -> Result<ControlOutcome, SubscriberApplyError> {
+        confirm(conn, command, now.unix_timestamp()).await
     }
 
     pub(crate) async fn remove(
         &self,
+        conn: &mut SqliteConnection,
         command: ManageEnrollment,
-    ) -> Result<ControlOutcome, SubscriberMutationError> {
-        self.mutations
-            .send(
-                |respond_to| Mutation::RemoveMailEnrollment {
-                    command,
-                    respond_to,
-                },
-                SubscriberCommandError::OutcomeUnknown,
-            )
-            .await
+        now: OffsetDateTime,
+    ) -> Result<ControlOutcome, SubscriberApplyError> {
+        remove(conn, command, now.unix_timestamp()).await
     }
 
     pub(crate) async fn claim_confirmation(
         &self,
+        conn: &mut SqliteConnection,
         command: ClaimConfirmation,
-    ) -> Result<DeliveryAdmission, SubscriberMutationError> {
-        self.mutations
-            .send(
-                |respond_to| Mutation::ClaimMailConfirmation {
-                    command,
-                    respond_to,
-                },
-                SubscriberCommandError::OutcomeUnknown,
-            )
-            .await
+        now: OffsetDateTime,
+    ) -> Result<DeliveryAdmission, SubscriberApplyError> {
+        claim_confirmation(conn, command, now.unix_timestamp()).await
     }
 
     pub(crate) async fn admit_campaign_recipient(
         &self,
+        conn: &mut SqliteConnection,
         command: AdmitCampaignRecipient,
-    ) -> Result<DeliveryAdmission, SubscriberMutationError> {
-        self.mutations
-            .send(
-                |respond_to| Mutation::AdmitMailRecipient {
-                    command,
-                    respond_to,
-                },
-                SubscriberCommandError::OutcomeUnknown,
-            )
-            .await
+        now: OffsetDateTime,
+    ) -> Result<DeliveryAdmission, SubscriberApplyError> {
+        admit_campaign_recipient(conn, command, now).await
     }
 
     pub(crate) async fn finish_attempt(
         &self,
+        conn: &mut SqliteConnection,
         command: FinishAttempt,
-    ) -> Result<AttemptOutcome, SubscriberMutationError> {
-        self.mutations
-            .send(
-                |respond_to| Mutation::FinishMailAttempt {
-                    command,
-                    respond_to,
-                },
-                SubscriberCommandError::OutcomeUnknown,
-            )
-            .await
+        now: OffsetDateTime,
+    ) -> Result<AttemptOutcome, SubscriberApplyError> {
+        finish_attempt(conn, command, now.unix_timestamp()).await
     }
 
     pub(crate) async fn apply_feedback(
         &self,
+        conn: &mut SqliteConnection,
         command: ApplyFeedback,
-    ) -> Result<ControlOutcome, SubscriberMutationError> {
-        self.mutations
-            .send(
-                |respond_to| Mutation::ApplyMailFeedback {
-                    command,
-                    respond_to,
-                },
-                SubscriberCommandError::OutcomeUnknown,
-            )
-            .await
+        now: OffsetDateTime,
+    ) -> Result<ControlOutcome, SubscriberApplyError> {
+        apply_feedback(conn, command, now.unix_timestamp()).await
     }
 
-    pub(crate) async fn quarantine_interrupted(&self) -> Result<u64, SubscriberMutationError> {
-        self.mutations
-            .send(
-                |respond_to| Mutation::QuarantineMailAttempts { respond_to },
-                SubscriberCommandError::OutcomeUnknown,
-            )
-            .await
+    pub(crate) async fn quarantine_interrupted(
+        &self,
+        conn: &mut SqliteConnection,
+        now: OffsetDateTime,
+    ) -> Result<u64, SubscriberApplyError> {
+        quarantine_interrupted(conn, now.unix_timestamp()).await
     }
 
-    pub(crate) async fn cleanup(&self) -> Result<SubscriberCleanup, SubscriberMutationError> {
-        self.mutations
-            .send(
-                |respond_to| Mutation::CleanupMailSubscribers { respond_to },
-                SubscriberCommandError::OutcomeUnknown,
-            )
-            .await
+    pub(crate) async fn cleanup(
+        &self,
+        conn: &mut SqliteConnection,
+        now: OffsetDateTime,
+    ) -> Result<SubscriberCleanup, SubscriberApplyError> {
+        cleanup(conn, now.unix_timestamp()).await
     }
 
     pub(crate) async fn queued_confirmations(
         &self,
+        readers: &SqlitePool,
         configuration_binding: [u8; 32],
         limit: usize,
     ) -> Result<Vec<ConfirmationHandle>, SubscriberLoadError> {
         bounded_limit(limit)?;
         sqlx::query("SELECT attempt.attempt_id,attempt.enrollment_id,attempt.generation,enrollment.pending_expires_at FROM mail_attempts AS attempt JOIN mail_enrollments AS enrollment ON enrollment.enrollment_id=attempt.enrollment_id AND enrollment.generation=attempt.generation WHERE attempt.kind = 'confirmation' AND attempt.outcome = 'queued' AND enrollment.state='pending' AND attempt.configuration_binding=? AND attempt.retry_after<=? ORDER BY attempt.created_at,attempt.attempt_id LIMIT ?")
-            .bind(configuration_binding.as_slice()).bind(OffsetDateTime::now_utc().unix_timestamp()).bind(limit as i64).fetch_all(&self.readers).await?.into_iter().map(|row| Ok(ConfirmationHandle {
+            .bind(configuration_binding.as_slice()).bind(OffsetDateTime::now_utc().unix_timestamp()).bind(limit as i64).fetch_all(readers).await?.into_iter().map(|row| Ok(ConfirmationHandle {
                 attempt_id: row_uuid(&row,"attempt_id")?, enrollment: row_uuid(&row,"enrollment_id")?, generation: row_uuid(&row,"generation")?,
                 pending_expires_at: stored_time(row.try_get("pending_expires_at")?)?,
             })).collect()
@@ -454,6 +313,7 @@ impl SubscriberStore {
 
     pub(crate) async fn recipients(
         &self,
+        readers: &SqlitePool,
         campaign: &Campaign,
         after: Option<Uuid>,
         limit: usize,
@@ -473,14 +333,17 @@ impl SubscriberStore {
         sqlx::query("SELECT enrollment_id,generation FROM mail_enrollments AS enrollment WHERE state = 'active' AND confirmed_sequence <= ? AND enrollment_id > ? AND NOT EXISTS (SELECT 1 FROM mail_attempts WHERE campaign_id = ? AND enrollment_id = enrollment.enrollment_id AND generation = enrollment.generation AND outcome != 'queued') ORDER BY enrollment_id LIMIT ?")
             .bind(i64::try_from(cutoff).map_err(|_| SubscriberLoadError::CorruptStoredState)?)
             .bind(after.unwrap_or(Uuid::nil()).as_bytes().as_slice()).bind(campaign.campaign_id.0.as_bytes().as_slice()).bind(limit as i64)
-            .fetch_all(&self.readers).await?.into_iter().map(|row| Ok(RecipientHandle {
+            .fetch_all(readers).await?.into_iter().map(|row| Ok(RecipientHandle {
                 enrollment: row_uuid(&row,"enrollment_id")?, generation: row_uuid(&row,"generation")?,
             })).collect()
     }
 
     /// Validate bounded rows before an offline restore can accept their database.
-    pub(crate) async fn validate_all(&self) -> Result<(), SubscriberLoadError> {
-        let mut transaction = self.readers.begin().await?;
+    pub(crate) async fn validate_all(
+        &self,
+        readers: &SqlitePool,
+    ) -> Result<(), SubscriberLoadError> {
+        let mut transaction = readers.begin().await?;
         let counts:(i64,i64,i64,i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM mail_control_state),(SELECT count(*) FROM mail_enrollments),(SELECT count(*) FROM mail_attempts),(SELECT count(*) FROM mail_suppressions),(SELECT count(*) FROM mail_daily_budget)").fetch_one(&mut *transaction).await?;
         if !(0..=1).contains(&counts.0)
             || counts.1 > MAX_ENROLLMENTS
@@ -529,7 +392,7 @@ impl SubscriberStore {
 
 /// Apply the same rehydration rules in a bounded scan during offline acceptance.
 async fn validate_private_pages(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     select: &str,
     id_column: &str,
     expected: i64,
@@ -547,7 +410,7 @@ async fn validate_private_pages(
             .push(id_column)
             .push(" LIMIT 100")
             .build()
-            .fetch_all(&mut **transaction)
+            .fetch_all(&mut *transaction)
             .await?;
         if rows.is_empty() {
             break;
@@ -582,21 +445,21 @@ fn validate_control_row(row: &SqliteRow) -> Result<(), SubscriberLoadError> {
 }
 
 async fn validate_reset_history(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
 ) -> Result<(), SubscriberLoadError> {
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM mail_consent_resets")
-        .fetch_one(&mut **transaction)
+        .fetch_one(&mut *transaction)
         .await?;
     if count > MAX_CONSENT_RESETS {
         return Err(SubscriberLoadError::CorruptStoredState);
     }
     let valid: bool = sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM mail_attempts WHERE mail_epoch!=(SELECT mail_epoch FROM mail_control_state)) AND NOT EXISTS(SELECT 1 FROM mail_consent_resets WHERE retired_epoch=(SELECT mail_epoch FROM mail_control_state) OR retired_epoch=new_epoch OR length(command_fingerprint)!=32 OR length(idempotency_key)!=16 OR length(audit_event_id)!=16) AND NOT EXISTS(SELECT 1 FROM mail_consent_resets AS receipt LEFT JOIN admin_audit_events AS audit ON receipt.audit_event_id=audit.audit_event_id WHERE audit.audit_event_id IS NULL OR audit.outcome!='succeeded' OR audit.action NOT IN ('mail.consent.reset','instance.restore.accept') OR receipt.idempotency_key!=audit.idempotency_key)")
-        .fetch_one(&mut **transaction).await?;
+        .fetch_one(&mut *transaction).await?;
     if !valid {
         return Err(SubscriberLoadError::CorruptStoredState);
     }
     // Receipts contain only aggregate counts and global random identities.
-    let rows = sqlx::query("SELECT version,retired_epoch,new_epoch,discarded_enrollments,discarded_attempts,quarantined_campaigns FROM mail_consent_resets").fetch_all(&mut **transaction).await?;
+    let rows = sqlx::query("SELECT version,retired_epoch,new_epoch,discarded_enrollments,discarded_attempts,quarantined_campaigns FROM mail_consent_resets").fetch_all(&mut *transaction).await?;
     for row in rows {
         reset_result(&row)?;
     }
@@ -720,9 +583,9 @@ impl ControlStatusRow {
     }
 }
 
-async fn policy(transaction: &mut Transaction<'_, Sqlite>) -> Result<Policy, SubscriberApplyError> {
+async fn policy(transaction: &mut SqliteConnection) -> Result<Policy, SubscriberApplyError> {
     let row = sqlx::query("SELECT configuration_binding,length(configuration_binding) AS binding_bytes,mode,enrollment_sequence,CASE WHEN feedback_gap=0 THEN last_feedback_ok_at END AS last_feedback_ok_at FROM mail_control_state WHERE singleton=1")
-        .fetch_optional(&mut **transaction).await?.ok_or(SubscriberCommandError::ControlsUnavailable)?;
+        .fetch_optional(&mut *transaction).await?.ok_or(SubscriberCommandError::ControlsUnavailable)?;
     let stored = PolicyRow::from_row(&row)?;
     let configured = stored.configured().map_err(load_error)?;
     stored_optional_time(stored.last_feedback_ok_at).map_err(load_error)?;
@@ -737,7 +600,7 @@ async fn policy(transaction: &mut Transaction<'_, Sqlite>) -> Result<Policy, Sub
 }
 
 async fn require_enabled(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     binding: [u8; 32],
     now: i64,
 ) -> Result<Policy, SubscriberApplyError> {
@@ -756,35 +619,35 @@ async fn require_enabled(
 }
 
 pub(crate) async fn initialize_controls(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     binding: [u8; 32],
 ) -> Result<(), SubscriberApplyError> {
     let existing: Option<Vec<u8>> =
         sqlx::query_scalar("SELECT control_binding FROM mail_control_state WHERE singleton = 1")
-            .fetch_optional(&mut **transaction)
+            .fetch_optional(&mut *transaction)
             .await?;
     if let Some(existing) = existing {
         if existing.as_slice() == binding {
             return Ok(());
         }
-        let retained: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM mail_enrollments) OR EXISTS(SELECT 1 FROM mail_attempts) OR EXISTS(SELECT 1 FROM mail_suppressions)").fetch_one(&mut **transaction).await?;
+        let retained: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM mail_enrollments) OR EXISTS(SELECT 1 FROM mail_attempts) OR EXISTS(SELECT 1 FROM mail_suppressions)").fetch_one(&mut *transaction).await?;
         if retained {
             return Err(SubscriberCommandError::ControlIdentityChanged.into());
         }
-        sqlx::query("UPDATE mail_control_state SET control_binding=?,mode='paused',last_feedback_ok_at=NULL WHERE singleton=1").bind(binding.as_slice()).execute(&mut **transaction).await?;
+        sqlx::query("UPDATE mail_control_state SET control_binding=?,mode='paused',last_feedback_ok_at=NULL WHERE singleton=1").bind(binding.as_slice()).execute(&mut *transaction).await?;
     } else {
         sqlx::query(
             "INSERT INTO mail_control_state (singleton,control_binding,mail_epoch,control_version,configuration_binding,mode,enrollment_sequence,last_feedback_ok_at,feedback_gap) VALUES (1,?,?,1,NULL,'paused',0,NULL,0)",
         )
         .bind(binding.as_slice()).bind(Uuid::new_v4().as_bytes().as_slice())
-        .execute(&mut **transaction)
+        .execute(&mut *transaction)
         .await?;
     }
     Ok(())
 }
 
 pub(crate) async fn set_policy(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     value: SubscriberPolicy,
     now: i64,
 ) -> Result<(), SubscriberApplyError> {
@@ -794,7 +657,7 @@ pub(crate) async fn set_policy(
         SubscriberMode::Enabled => "enabled",
     };
     let changed = sqlx::query("UPDATE mail_control_state SET control_version=control_version+1,configuration_binding=?,mode=?,last_feedback_ok_at=NULL WHERE singleton=1")
-        .bind(value.configuration_binding.as_slice()).bind(mode).execute(&mut **transaction).await?.rows_affected();
+        .bind(value.configuration_binding.as_slice()).bind(mode).execute(&mut *transaction).await?.rows_affected();
     if changed != 1 {
         return Err(SubscriberCommandError::ControlsUnavailable.into());
     }
@@ -804,13 +667,13 @@ pub(crate) async fn set_policy(
 /// A queued confirmation contains no transmitted controls. Reconfiguration
 /// must retire it before a different sender identity can capture its address.
 async fn cancel_obsolete_confirmations(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     binding: [u8; 32],
     now: i64,
 ) -> Result<(), SubscriberApplyError> {
     let mut count = 0;
     loop {
-        let rows=sqlx::query("SELECT enrollment_id FROM mail_attempts WHERE kind='confirmation' AND outcome='queued' AND configuration_binding!=? ORDER BY attempt_id LIMIT 100").bind(binding.as_slice()).fetch_all(&mut **transaction).await?;
+        let rows=sqlx::query("SELECT enrollment_id FROM mail_attempts WHERE kind='confirmation' AND outcome='queued' AND configuration_binding!=? ORDER BY attempt_id LIMIT 100").bind(binding.as_slice()).fetch_all(&mut *transaction).await?;
         if rows.is_empty() {
             return Ok(());
         }
@@ -829,17 +692,15 @@ async fn cancel_obsolete_confirmations(
     }
 }
 
-pub(crate) async fn pause(
-    transaction: &mut Transaction<'_, Sqlite>,
-) -> Result<(), SubscriberApplyError> {
+pub(crate) async fn pause(transaction: &mut SqliteConnection) -> Result<(), SubscriberApplyError> {
     sqlx::query("UPDATE mail_control_state SET mode='paused',last_feedback_ok_at=NULL")
-        .execute(&mut **transaction)
+        .execute(&mut *transaction)
         .await?;
     Ok(())
 }
 
 pub(crate) async fn require_campaign_configuration(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     binding: [u8; 32],
     now: OffsetDateTime,
 ) -> Result<(), CampaignApplyError> {
@@ -875,7 +736,7 @@ pub(crate) async fn require_campaign_configuration(
 /// Before a run is established only degradation is permitted. Successful
 /// observations require the durable run fence and source continuity checks.
 pub(crate) async fn record_feedback_health(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     binding: [u8; 32],
     health: FeedbackHealth,
     _now: i64,
@@ -885,7 +746,7 @@ pub(crate) async fn record_feedback_health(
         FeedbackHealth::Unavailable => false,
         FeedbackHealth::ReconciliationRequired => true,
     };
-    let changed=sqlx::query("UPDATE mail_control_state SET last_feedback_ok_at=NULL,feedback_gap=max(feedback_gap,?) WHERE singleton=1 AND configuration_binding=?").bind(i64::from(gap)).bind(binding.as_slice()).execute(&mut **transaction).await?.rows_affected();
+    let changed=sqlx::query("UPDATE mail_control_state SET last_feedback_ok_at=NULL,feedback_gap=max(feedback_gap,?) WHERE singleton=1 AND configuration_binding=?").bind(i64::from(gap)).bind(binding.as_slice()).execute(&mut *transaction).await?.rows_affected();
     if changed != 1 {
         return Err(SubscriberCommandError::ConfigurationChanged.into());
     }
@@ -895,11 +756,11 @@ pub(crate) async fn record_feedback_health(
 /// A broken source contract can lose or admit untrusted feedback. Empty initial
 /// setup has no consent to reconcile; checking that fact belongs to this writer.
 pub(crate) async fn record_feedback_integrity_failure(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     binding: [u8; 32],
 ) -> Result<FeedbackHealth, SubscriberApplyError> {
     let gap: i64 = sqlx::query_scalar("UPDATE mail_control_state SET last_feedback_ok_at=NULL,feedback_gap=max(feedback_gap,EXISTS(SELECT 1 FROM mail_enrollments WHERE state IN ('pending','active')) OR EXISTS(SELECT 1 FROM mail_attempts)) WHERE singleton=1 AND configuration_binding=? RETURNING feedback_gap")
-        .bind(binding.as_slice()).fetch_optional(&mut **transaction).await?.ok_or(SubscriberCommandError::ConfigurationChanged)?;
+        .bind(binding.as_slice()).fetch_optional(&mut *transaction).await?.ok_or(SubscriberCommandError::ConfigurationChanged)?;
     match gap {
         0 => Ok(FeedbackHealth::Unavailable),
         1 => Ok(FeedbackHealth::ReconciliationRequired),
@@ -1011,18 +872,18 @@ fn stored_boolean(value: i64) -> Result<bool, SubscriberLoadError> {
 }
 
 async fn feedback_continuity(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     binding: [u8; 32],
 ) -> Result<FeedbackContinuity, SubscriberApplyError> {
     let row=sqlx::query("SELECT feedback_run,feedback_source,feedback_retention,last_feedback_observed_at,feedback_gap,feedback_provider_at,feedback_clock_regressed,feedback_poll,feedback_poll_signed_at,feedback_recover_after,feedback_quiet_since FROM mail_control_state WHERE singleton=1 AND configuration_binding=?")
-        .bind(binding.as_slice()).fetch_optional(&mut **transaction).await?.ok_or(SubscriberCommandError::ConfigurationChanged)?;
+        .bind(binding.as_slice()).fetch_optional(&mut *transaction).await?.ok_or(SubscriberCommandError::ConfigurationChanged)?;
     FeedbackContinuity::from_row(&row).map_err(load_error)
 }
 
 async fn has_retained_subscribers(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
 ) -> Result<bool, SubscriberApplyError> {
-    Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM mail_enrollments WHERE state IN ('pending','active')) OR EXISTS(SELECT 1 FROM mail_attempts)").fetch_one(&mut **transaction).await?)
+    Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM mail_enrollments WHERE state IN ('pending','active')) OR EXISTS(SELECT 1 FROM mail_attempts)").fetch_one(&mut *transaction).await?)
 }
 
 fn feedback_gap(
@@ -1039,7 +900,7 @@ fn feedback_gap(
 }
 
 pub(crate) async fn begin_feedback_run(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     command: BeginFeedbackRun,
     _now: i64,
 ) -> Result<FeedbackRunAdmission, SubscriberApplyError> {
@@ -1066,7 +927,7 @@ pub(crate) async fn begin_feedback_run(
         .retention_seconds
         .min(previous.retention.unwrap_or(command.retention_seconds));
     sqlx::query("UPDATE mail_control_state SET feedback_run=?,feedback_source=?,feedback_retention=?,feedback_gap=?,last_feedback_ok_at=NULL,feedback_poll=NULL,feedback_poll_signed_at=NULL,feedback_recover_after=?,feedback_quiet_since=NULL,feedback_provider_at=?,feedback_clock_regressed=? WHERE singleton=1")
-        .bind(run_id.as_bytes().as_slice()).bind(command.source_binding.as_slice()).bind(i64::from(retention)).bind(i64::from(gap)).bind(recover_after).bind(Some(provider_now).max(previous.provider_at)).bind(i64::from(previous.provider_at.is_some_and(|saved|provider_now<saved))).execute(&mut **transaction).await?;
+        .bind(run_id.as_bytes().as_slice()).bind(command.source_binding.as_slice()).bind(i64::from(retention)).bind(i64::from(gap)).bind(recover_after).bind(Some(provider_now).max(previous.provider_at)).bind(i64::from(previous.provider_at.is_some_and(|saved|provider_now<saved))).execute(&mut *transaction).await?;
     Ok(FeedbackRunAdmission {
         run_id,
         health: if gap {
@@ -1079,7 +940,7 @@ pub(crate) async fn begin_feedback_run(
 }
 
 pub(crate) async fn record_feedback_observation(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     command: RecordFeedbackObservation,
     now: i64,
 ) -> Result<(), SubscriberApplyError> {
@@ -1141,7 +1002,7 @@ pub(crate) async fn record_feedback_observation(
             .min(previous.retention.unwrap_or(command.retention_seconds))
     };
     sqlx::query("UPDATE mail_control_state SET feedback_source=?,feedback_retention=?,feedback_gap=?,last_feedback_ok_at=CASE WHEN ? THEN last_feedback_ok_at ELSE ? END,last_feedback_observed_at=COALESCE(?,last_feedback_observed_at),feedback_provider_at=COALESCE(?,feedback_provider_at),feedback_recover_after=?,feedback_quiet_since=?,feedback_clock_regressed=? WHERE singleton=1")
-        .bind(command.source_binding.as_slice()).bind(i64::from(retention)).bind(i64::from(gap)).bind(preserve_freshness).bind(ready.then_some(now)).bind(observed).bind(advancing).bind(recover_after).bind(quiet_since).bind(i64::from(clock_regressed)).execute(&mut **transaction).await?;
+        .bind(command.source_binding.as_slice()).bind(i64::from(retention)).bind(i64::from(gap)).bind(preserve_freshness).bind(ready.then_some(now)).bind(observed).bind(advancing).bind(recover_after).bind(quiet_since).bind(i64::from(clock_regressed)).execute(&mut *transaction).await?;
     Ok(())
 }
 
@@ -1195,7 +1056,7 @@ impl FeedbackContinuity {
 }
 
 pub(crate) async fn begin_feedback_poll(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     binding: [u8; 32],
     run_id: Uuid,
     now: i64,
@@ -1227,18 +1088,18 @@ pub(crate) async fn begin_feedback_poll(
     )
     .bind(intent.poll_id.as_bytes().as_slice())
     .bind(now)
-    .execute(&mut **transaction)
+    .execute(&mut *transaction)
     .await?;
     Ok(FeedbackPollAdmission::Ready(intent))
 }
 
 pub(crate) async fn complete_feedback_poll(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     binding: [u8; 32],
     run_id: Uuid,
     poll_id: Uuid,
 ) -> Result<(), SubscriberApplyError> {
-    let changed=sqlx::query("UPDATE mail_control_state SET feedback_poll=NULL,feedback_poll_signed_at=NULL WHERE singleton=1 AND configuration_binding=? AND feedback_run=? AND feedback_poll=?").bind(binding.as_slice()).bind(run_id.as_bytes().as_slice()).bind(poll_id.as_bytes().as_slice()).execute(&mut **transaction).await?.rows_affected();
+    let changed=sqlx::query("UPDATE mail_control_state SET feedback_poll=NULL,feedback_poll_signed_at=NULL WHERE singleton=1 AND configuration_binding=? AND feedback_run=? AND feedback_poll=?").bind(binding.as_slice()).bind(run_id.as_bytes().as_slice()).bind(poll_id.as_bytes().as_slice()).execute(&mut *transaction).await?.rows_affected();
     if changed != 1 {
         return Err(SubscriberCommandError::ConfigurationChanged.into());
     }
@@ -1246,7 +1107,7 @@ pub(crate) async fn complete_feedback_poll(
 }
 
 pub(crate) async fn defer_feedback_poll(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     binding: [u8; 32],
     run_id: Uuid,
     poll_id: Uuid,
@@ -1262,16 +1123,16 @@ pub(crate) async fn defer_feedback_poll(
     let recover_after = previous
         .recover_after
         .max(Some(poll.recover_after.unix_timestamp()));
-    sqlx::query("UPDATE mail_control_state SET feedback_poll=NULL,feedback_poll_signed_at=NULL,feedback_recover_after=?,feedback_quiet_since=NULL,last_feedback_ok_at=NULL WHERE singleton=1").bind(recover_after).execute(&mut **transaction).await?;
+    sqlx::query("UPDATE mail_control_state SET feedback_poll=NULL,feedback_poll_signed_at=NULL,feedback_recover_after=?,feedback_quiet_since=NULL,last_feedback_ok_at=NULL WHERE singleton=1").bind(recover_after).execute(&mut *transaction).await?;
     Ok(())
 }
 
 pub(crate) async fn finish_feedback_run(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     binding: [u8; 32],
     run_id: Uuid,
 ) -> Result<(), SubscriberApplyError> {
-    let changed=sqlx::query("UPDATE mail_control_state SET feedback_run=NULL,last_feedback_ok_at=NULL WHERE singleton=1 AND configuration_binding=? AND feedback_run=? AND feedback_poll IS NULL").bind(binding.as_slice()).bind(run_id.as_bytes().as_slice()).execute(&mut **transaction).await?.rows_affected();
+    let changed=sqlx::query("UPDATE mail_control_state SET feedback_run=NULL,last_feedback_ok_at=NULL WHERE singleton=1 AND configuration_binding=? AND feedback_run=? AND feedback_poll IS NULL").bind(binding.as_slice()).bind(run_id.as_bytes().as_slice()).execute(&mut *transaction).await?.rows_affected();
     if changed != 1 {
         return Err(SubscriberCommandError::ConfigurationChanged.into());
     }
@@ -1279,31 +1140,29 @@ pub(crate) async fn finish_feedback_run(
 }
 
 pub(crate) async fn audience_cutoff(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
 ) -> Result<u64, CampaignApplyError> {
     let sequence: Option<i64> =
         sqlx::query_scalar("SELECT enrollment_sequence FROM mail_control_state WHERE singleton=1")
-            .fetch_optional(&mut **transaction)
+            .fetch_optional(&mut *transaction)
             .await?;
     u64::try_from(sequence.unwrap_or(0)).map_err(|_| CampaignApplyError::CorruptStoredState)
 }
 
 async fn record_admission(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     day: i64,
     confirmation: bool,
 ) -> Result<(), SubscriberApplyError> {
     sqlx::query("INSERT INTO mail_daily_budget VALUES (?,1,?) ON CONFLICT(day) DO UPDATE SET total=total+1,confirmations=confirmations+excluded.confirmations")
-        .bind(day).bind(i64::from(confirmation)).execute(&mut **transaction).await?;
+        .bind(day).bind(i64::from(confirmation)).execute(&mut *transaction).await?;
     Ok(())
 }
 
-async fn instance_version(
-    transaction: &mut Transaction<'_, Sqlite>,
-) -> Result<i64, SubscriberApplyError> {
+async fn instance_version(transaction: &mut SqliteConnection) -> Result<i64, SubscriberApplyError> {
     let version: i64 =
         sqlx::query_scalar("SELECT version FROM instance_identity WHERE singleton=1")
-            .fetch_one(&mut **transaction)
+            .fetch_one(&mut *transaction)
             .await?;
     if version <= 0 {
         return Err(SubscriberApplyError::CorruptStoredState);
@@ -1510,14 +1369,14 @@ fn enrollment(row: SqliteRow) -> Result<Enrollment, SubscriberLoadError> {
 }
 
 async fn load_enrollment(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     id: Uuid,
 ) -> Result<Option<Enrollment>, SubscriberApplyError> {
     QueryBuilder::new(ENROLLMENTS)
         .push(" WHERE enrollment_id=")
         .push_bind(id.as_bytes().as_slice())
         .build()
-        .fetch_optional(&mut **transaction)
+        .fetch_optional(&mut *transaction)
         .await?
         .map(enrollment)
         .transpose()
@@ -1525,7 +1384,7 @@ async fn load_enrollment(
 }
 
 async fn suppressed(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     digest: &SubscriberDigest,
     now: i64,
 ) -> Result<bool, SubscriberApplyError> {
@@ -1534,12 +1393,12 @@ async fn suppressed(
     )
     .bind(digest.as_bytes().as_slice())
     .bind(now)
-    .fetch_one(&mut **transaction)
+    .fetch_one(&mut *transaction)
     .await?)
 }
 
 pub(crate) async fn request_enrollment(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     command: RequestEnrollment,
     now: i64,
 ) -> Result<EnrollmentRequestResult, SubscriberApplyError> {
@@ -1563,13 +1422,13 @@ pub(crate) async fn request_enrollment(
     let (enrollments, attempts): (i64, i64) = sqlx::query_as(
         "SELECT (SELECT count(*) FROM mail_enrollments),(SELECT count(*) FROM mail_attempts)",
     )
-    .fetch_one(&mut **transaction)
+    .fetch_one(&mut *transaction)
     .await?;
     if enrollments >= MAX_ENROLLMENTS || attempts >= MAX_ATTEMPTS {
         return Ok(EnrollmentRequestResult::Unchanged);
     }
     let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM mail_enrollments WHERE enrollment_id=?) OR EXISTS(SELECT 1 FROM mail_attempts WHERE attempt_id=?)")
-        .bind(command.enrollment.as_bytes().as_slice()).bind(command.confirmation_attempt.as_bytes().as_slice()).fetch_one(&mut **transaction).await?;
+        .bind(command.enrollment.as_bytes().as_slice()).bind(command.confirmation_attempt.as_bytes().as_slice()).fetch_one(&mut *transaction).await?;
     if exists {
         return Ok(EnrollmentRequestResult::Unchanged);
     }
@@ -1583,14 +1442,14 @@ pub(crate) async fn request_enrollment(
 }
 
 async fn load_mailbox(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     digest: &SubscriberDigest,
 ) -> Result<Option<Enrollment>, SubscriberApplyError> {
     QueryBuilder::new(ENROLLMENTS)
         .push(" WHERE mailbox_digest=")
         .push_bind(digest.as_bytes().as_slice())
         .build()
-        .fetch_optional(&mut **transaction)
+        .fetch_optional(&mut *transaction)
         .await?
         .map(enrollment)
         .transpose()
@@ -1598,7 +1457,7 @@ async fn load_mailbox(
 }
 
 async fn insert_requested_enrollment(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     command: RequestEnrollment,
     day: i64,
     now: i64,
@@ -1607,27 +1466,27 @@ async fn insert_requested_enrollment(
     let (mail_epoch, feedback_source) = current_delivery_identity(transaction).await?;
     sqlx::query("INSERT INTO mail_enrollments (enrollment_id,generation,mailbox_digest,address,state,pending_expires_at,created_at,confirmation_requested_at) VALUES (?,?,?,?,'pending',?,?,?)")
         .bind(command.enrollment.as_bytes().as_slice()).bind(command.generation.as_bytes().as_slice()).bind(command.mailbox_digest.as_bytes().as_slice())
-        .bind(command.address.as_str()).bind(now+PENDING_SECONDS).bind(now).bind(now).execute(&mut **transaction).await?;
+        .bind(command.address.as_str()).bind(now+PENDING_SECONDS).bind(now).bind(now).execute(&mut *transaction).await?;
     sqlx::query("INSERT INTO mail_attempts (mail_epoch,feedback_source,attempt_id,attempt_fence,enrollment_id,generation,kind,recipient_binding,configuration_binding,instance_version,outcome,budget_day,created_at,retire_at) VALUES (?,?,?,?,?,?,'confirmation',?,?,?,'queued',?,?,?)")
         .bind(mail_epoch.as_bytes().as_slice()).bind(feedback_source.as_slice()).bind(command.confirmation_attempt.as_bytes().as_slice()).bind(Uuid::new_v4().as_bytes().as_slice()).bind(command.enrollment.as_bytes().as_slice()).bind(command.generation.as_bytes().as_slice())
-        .bind(recipient_binding(command.confirmation_attempt,&command.mailbox_digest).as_slice()).bind(command.configuration_binding.as_slice()).bind(instance).bind(day).bind(now).bind(now+ATTEMPT_RETENTION_SECONDS).execute(&mut **transaction).await?;
+        .bind(recipient_binding(command.confirmation_attempt,&command.mailbox_digest).as_slice()).bind(command.configuration_binding.as_slice()).bind(instance).bind(day).bind(now).bind(now+ATTEMPT_RETENTION_SECONDS).execute(&mut *transaction).await?;
     Ok(())
 }
 
 async fn remove_enrollment(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     enrollment: Uuid,
     now: i64,
 ) -> Result<(), SubscriberApplyError> {
     sqlx::query("UPDATE mail_attempts SET outcome='cancelled',finished_at=? WHERE enrollment_id=? AND outcome='queued'")
-        .bind(now).bind(enrollment.as_bytes().as_slice()).execute(&mut **transaction).await?;
+        .bind(now).bind(enrollment.as_bytes().as_slice()).execute(&mut *transaction).await?;
     sqlx::query("UPDATE mail_enrollments SET address=NULL,mailbox_digest=NULL,nonce_digest=NULL,nonce_expires_at=NULL,pending_expires_at=NULL,confirmed_at=NULL,confirmed_sequence=NULL,state='removed',retire_at=? WHERE enrollment_id=?")
-        .bind(now+ATTEMPT_RETENTION_SECONDS).bind(enrollment.as_bytes().as_slice()).execute(&mut **transaction).await?;
+        .bind(now+ATTEMPT_RETENTION_SECONDS).bind(enrollment.as_bytes().as_slice()).execute(&mut *transaction).await?;
     Ok(())
 }
 
 pub(crate) async fn remove(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     command: ManageEnrollment,
     now: i64,
 ) -> Result<ControlOutcome, SubscriberApplyError> {
@@ -1646,7 +1505,7 @@ pub(crate) async fn remove(
 }
 
 pub(crate) async fn confirm(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     command: ConfirmEnrollment,
     now: i64,
 ) -> Result<ControlOutcome, SubscriberApplyError> {
@@ -1683,10 +1542,10 @@ pub(crate) async fn confirm(
         .ok_or(SubscriberApplyError::CorruptStoredState)?;
     sqlx::query("UPDATE mail_control_state SET enrollment_sequence=? WHERE singleton=1")
         .bind(sequence)
-        .execute(&mut **transaction)
+        .execute(&mut *transaction)
         .await?;
     sqlx::query("UPDATE mail_enrollments SET state='active',nonce_digest=NULL,nonce_expires_at=NULL,pending_expires_at=NULL,confirmed_at=?,confirmed_sequence=? WHERE enrollment_id=?")
-        .bind(now).bind(sequence).bind(command.enrollment.as_bytes().as_slice()).execute(&mut **transaction).await?;
+        .bind(now).bind(sequence).bind(command.enrollment.as_bytes().as_slice()).execute(&mut *transaction).await?;
     Ok(ControlOutcome::Changed)
 }
 
@@ -1836,14 +1695,14 @@ fn attempt(row: SqliteRow) -> Result<Attempt, SubscriberLoadError> {
 }
 
 async fn load_attempt(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     id: Uuid,
 ) -> Result<Option<Attempt>, SubscriberApplyError> {
     QueryBuilder::new(ATTEMPTS)
         .push(" WHERE attempt_id=")
         .push_bind(id.as_bytes().as_slice())
         .build()
-        .fetch_optional(&mut **transaction)
+        .fetch_optional(&mut *transaction)
         .await?
         .map(attempt)
         .transpose()
@@ -1851,7 +1710,7 @@ async fn load_attempt(
 }
 
 pub(crate) async fn claim_confirmation(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     command: ClaimConfirmation,
     now: i64,
 ) -> Result<DeliveryAdmission, SubscriberApplyError> {
@@ -1897,7 +1756,7 @@ pub(crate) async fn claim_confirmation(
     .bind(command.nonce_digest.as_bytes().as_slice())
     .bind(expiry)
     .bind(enrollment.id.as_bytes().as_slice())
-    .execute(&mut **transaction)
+    .execute(&mut *transaction)
     .await?;
     let fence = Uuid::new_v4();
     sqlx::query(
@@ -1907,7 +1766,7 @@ pub(crate) async fn claim_confirmation(
     .bind(now)
     .bind(day)
     .bind(attempt.id.as_bytes().as_slice())
-    .execute(&mut **transaction)
+    .execute(&mut *transaction)
     .await?;
     enrollment
         .into_permit(
@@ -1921,7 +1780,7 @@ pub(crate) async fn claim_confirmation(
 }
 
 async fn load_campaign_attempt(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     command: &AdmitCampaignRecipient,
 ) -> Result<Option<Attempt>, SubscriberApplyError> {
     QueryBuilder::new(ATTEMPTS)
@@ -1932,7 +1791,7 @@ async fn load_campaign_attempt(
         .push(" AND generation=")
         .push_bind(command.generation.as_bytes().as_slice())
         .build()
-        .fetch_optional(&mut **transaction)
+        .fetch_optional(&mut *transaction)
         .await?
         .map(attempt)
         .transpose()
@@ -1940,7 +1799,7 @@ async fn load_campaign_attempt(
 }
 
 pub(crate) async fn admit_campaign_recipient(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     command: AdmitCampaignRecipient,
     now: OffsetDateTime,
 ) -> Result<DeliveryAdmission, SubscriberApplyError> {
@@ -2000,7 +1859,7 @@ pub(crate) async fn admit_campaign_recipient(
     sqlx::query("INSERT INTO mail_attempts (mail_epoch,feedback_source,attempt_id,attempt_fence,enrollment_id,generation,kind,campaign_id,campaign_fence,recipient_binding,configuration_binding,instance_version,outcome,budget_day,created_at,admitted_at,retire_at) VALUES (?,?,?,?,?,?,'campaign',?,?,?,?,?,'admitted',?,?,?,?)")
         .bind(mail_epoch.as_bytes().as_slice()).bind(feedback_source.as_slice()).bind(command.attempt_id.as_bytes().as_slice()).bind(fence.as_bytes().as_slice()).bind(enrollment.id.as_bytes().as_slice()).bind(enrollment.generation.as_bytes().as_slice())
         .bind(command.campaign_id.0.as_bytes().as_slice()).bind(command.campaign_fence.0.as_bytes().as_slice()).bind(recipient_binding(command.attempt_id,digest).as_slice()).bind(command.configuration_binding.as_slice()).bind(instance)
-        .bind(day).bind(seconds).bind(seconds).bind(seconds+ATTEMPT_RETENTION_SECONDS).execute(&mut **transaction).await?;
+        .bind(day).bind(seconds).bind(seconds).bind(seconds+ATTEMPT_RETENTION_SECONDS).execute(&mut *transaction).await?;
     enrollment
         .into_permit(
             mail_epoch,
@@ -2013,7 +1872,7 @@ pub(crate) async fn admit_campaign_recipient(
 }
 
 async fn retry_campaign_recipient(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     command: AdmitCampaignRecipient,
     enrollment: Enrollment,
     attempt: Attempt,
@@ -2029,7 +1888,7 @@ async fn retry_campaign_recipient(
     sqlx::query("UPDATE mail_attempts SET outcome='admitted',attempt_fence=?,campaign_fence=?,configuration_binding=?,feedback_source=?,admitted_at=?,budget_day=? WHERE attempt_id=? AND outcome='queued'")
         .bind(fence.as_bytes().as_slice()).bind(command.campaign_fence.0.as_bytes().as_slice())
         .bind(command.configuration_binding.as_slice()).bind(feedback_source.as_slice()).bind(now.unix_timestamp())
-        .bind(now.unix_timestamp().div_euclid(86_400)).bind(attempt.id.as_bytes().as_slice()).execute(&mut **transaction).await?;
+        .bind(now.unix_timestamp().div_euclid(86_400)).bind(attempt.id.as_bytes().as_slice()).execute(&mut *transaction).await?;
     enrollment
         .into_permit(
             mail_epoch,
@@ -2047,11 +1906,11 @@ enum DeliveryCapacity {
 }
 
 async fn reserve_delivery_capacity(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     seconds: i64,
 ) -> Result<DeliveryCapacity, SubscriberApplyError> {
     let total: i64 = sqlx::query_scalar("SELECT count(*) FROM mail_attempts")
-        .fetch_one(&mut **transaction)
+        .fetch_one(&mut *transaction)
         .await?;
     if total >= MAX_ATTEMPTS {
         return Ok(DeliveryCapacity::Deferred);
@@ -2123,11 +1982,11 @@ fn reset_result(row: &SqliteRow) -> Result<ResetSubscriberConsentResult, Subscri
 }
 
 async fn replay_reset(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     command: &ResetSubscriberConsent,
     fingerprint: [u8; 32],
 ) -> Result<Option<ResetSubscriberConsentResult>, SubscriberApplyError> {
-    let row=sqlx::query("SELECT audit.principal_kind,audit.actor_user_id,audit.session_id,audit.agent_credential_id,audit.action,audit.outcome,receipt.command_fingerprint,receipt.version,receipt.retired_epoch,receipt.new_epoch,receipt.discarded_enrollments,receipt.discarded_attempts,receipt.quarantined_campaigns FROM admin_audit_events AS audit LEFT JOIN mail_consent_resets AS receipt ON receipt.audit_event_id=audit.audit_event_id WHERE audit.idempotency_key=?").bind(command.audit.idempotency_key.0.as_bytes().as_slice()).fetch_optional(&mut **transaction).await?;
+    let row=sqlx::query("SELECT audit.principal_kind,audit.actor_user_id,audit.session_id,audit.agent_credential_id,audit.action,audit.outcome,receipt.command_fingerprint,receipt.version,receipt.retired_epoch,receipt.new_epoch,receipt.discarded_enrollments,receipt.discarded_attempts,receipt.quarantined_campaigns FROM admin_audit_events AS audit LEFT JOIN mail_consent_resets AS receipt ON receipt.audit_event_id=audit.audit_event_id WHERE audit.idempotency_key=?").bind(command.audit.idempotency_key.0.as_bytes().as_slice()).fetch_optional(&mut *transaction).await?;
     let Some(row) = row else {
         return Ok(None);
     };
@@ -2151,7 +2010,7 @@ async fn replay_reset(
 }
 
 pub(crate) async fn reset_consent(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     command: ResetSubscriberConsent,
     executed_at: OffsetDateTime,
 ) -> Result<ResetSubscriberConsentResult, SubscriberApplyError> {
@@ -2162,7 +2021,7 @@ pub(crate) async fn reset_consent(
     require_fresh_browser_owner(transaction, &command.audit.principal, executed_at)
         .await
         .map_err(auth_error)?;
-    let row=sqlx::query("SELECT control_version,configuration_binding,feedback_gap FROM mail_control_state WHERE singleton=1").fetch_optional(&mut **transaction).await?.ok_or(SubscriberCommandError::ControlsUnavailable)?;
+    let row=sqlx::query("SELECT control_version,configuration_binding,feedback_gap FROM mail_control_state WHERE singleton=1").fetch_optional(&mut *transaction).await?.ok_or(SubscriberCommandError::ControlsUnavailable)?;
     if row.try_get::<Option<&[u8]>, _>("configuration_binding")?
         != Some(command.configuration_binding.as_slice())
     {
@@ -2201,16 +2060,16 @@ pub(crate) async fn reset_consent(
 }
 
 async fn rotate_consent_epoch(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     quarantined_campaigns: u64,
 ) -> Result<ResetSubscriberConsentResult, SubscriberApplyError> {
     let history: i64 = sqlx::query_scalar("SELECT count(*) FROM mail_consent_resets")
-        .fetch_one(&mut **transaction)
+        .fetch_one(&mut *transaction)
         .await?;
     if history >= MAX_CONSENT_RESETS {
         return Err(SubscriberCommandError::Capacity.into());
     }
-    let row=sqlx::query("SELECT mail_epoch,control_version,(SELECT count(*) FROM mail_enrollments) AS enrollments,(SELECT count(*) FROM mail_attempts) AS attempts FROM mail_control_state WHERE singleton=1").fetch_one(&mut **transaction).await?;
+    let row=sqlx::query("SELECT mail_epoch,control_version,(SELECT count(*) FROM mail_enrollments) AS enrollments,(SELECT count(*) FROM mail_attempts) AS attempts FROM mail_control_state WHERE singleton=1").fetch_one(&mut *transaction).await?;
     let version = row
         .try_get::<i64, _>("control_version")?
         .checked_add(1)
@@ -2224,22 +2083,22 @@ async fn rotate_consent_epoch(
         quarantined_campaigns,
     };
     sqlx::query("DELETE FROM mail_attempts")
-        .execute(&mut **transaction)
+        .execute(&mut *transaction)
         .await?;
     sqlx::query("DELETE FROM mail_enrollments")
-        .execute(&mut **transaction)
+        .execute(&mut *transaction)
         .await?;
     // The reset preserves usage totals and hard-bounce/complaint suppression.
     // No restored or retired generation can be reconstructed by a later result.
     sqlx::query("UPDATE mail_settings SET mode='paused',version=version+1")
-        .execute(&mut **transaction)
+        .execute(&mut *transaction)
         .await?;
-    sqlx::query("UPDATE mail_control_state SET mail_epoch=?,control_version=?,mode='paused',feedback_gap=0,last_feedback_ok_at=NULL,last_feedback_observed_at=NULL,feedback_run=NULL,feedback_poll=NULL,feedback_poll_signed_at=NULL,feedback_recover_after=NULL,feedback_quiet_since=NULL,feedback_provider_at=NULL,feedback_clock_regressed=0,feedback_source=NULL,feedback_retention=NULL WHERE singleton=1").bind(result.new_epoch.as_bytes().as_slice()).bind(version).execute(&mut **transaction).await?;
+    sqlx::query("UPDATE mail_control_state SET mail_epoch=?,control_version=?,mode='paused',feedback_gap=0,last_feedback_ok_at=NULL,last_feedback_observed_at=NULL,feedback_run=NULL,feedback_poll=NULL,feedback_poll_signed_at=NULL,feedback_recover_after=NULL,feedback_quiet_since=NULL,feedback_provider_at=NULL,feedback_clock_regressed=0,feedback_source=NULL,feedback_retention=NULL WHERE singleton=1").bind(result.new_epoch.as_bytes().as_slice()).bind(version).execute(&mut *transaction).await?;
     Ok(result)
 }
 
 async fn insert_reset_receipt(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     key: Uuid,
     audit: Uuid,
     fingerprint: [u8; 32],
@@ -2255,17 +2114,17 @@ async fn insert_reset_receipt(
         .bind(result.discarded_enrollments as i64)
         .bind(result.discarded_attempts as i64)
         .bind(result.quarantined_campaigns as i64)
-        .execute(&mut **transaction)
+        .execute(&mut *transaction)
         .await?;
     Ok(())
 }
 
 async fn current_delivery_identity(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
 ) -> Result<(Uuid, [u8; 32]), SubscriberApplyError> {
     let row =
         sqlx::query("SELECT mail_epoch,feedback_source FROM mail_control_state WHERE singleton=1")
-            .fetch_optional(&mut **transaction)
+            .fetch_optional(&mut *transaction)
             .await?
             .ok_or(SubscriberCommandError::ControlsUnavailable)?;
     Ok((
@@ -2277,7 +2136,7 @@ async fn current_delivery_identity(
 }
 
 async fn retired_epoch(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     epoch: Uuid,
 ) -> Result<bool, SubscriberApplyError> {
     random_uuid(epoch)?;
@@ -2286,13 +2145,13 @@ async fn retired_epoch(
             "SELECT EXISTS(SELECT 1 FROM mail_consent_resets WHERE retired_epoch=?)",
         )
         .bind(epoch.as_bytes().as_slice())
-        .fetch_one(&mut **transaction)
+        .fetch_one(&mut *transaction)
         .await?,
     )
 }
 
 pub(crate) async fn finish_attempt(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     command: FinishAttempt,
     now: i64,
 ) -> Result<AttemptOutcome, SubscriberApplyError> {
@@ -2323,7 +2182,7 @@ pub(crate) async fn finish_attempt(
     }
     if matches!(command.outcome, SubmissionOutcome::Retryable) {
         sqlx::query("UPDATE mail_attempts SET outcome='queued',admitted_at=NULL,finished_at=NULL,retry_after=? WHERE attempt_id=?")
-            .bind(now.saturating_add(60)).bind(existing.id.as_bytes().as_slice()).execute(&mut **transaction).await?;
+            .bind(now.saturating_add(60)).bind(existing.id.as_bytes().as_slice()).execute(&mut *transaction).await?;
         return Ok(AttemptOutcome::Queued);
     }
     let (outcome, kind, provider) = match &command.outcome {
@@ -2341,7 +2200,7 @@ pub(crate) async fn finish_attempt(
     .bind(provider)
     .bind(now.max(existing.admitted_at.unwrap_or(now)))
     .bind(existing.id.as_bytes().as_slice())
-    .execute(&mut **transaction)
+    .execute(&mut *transaction)
     .await?;
     Ok(outcome)
 }
@@ -2382,7 +2241,7 @@ impl Attempt {
 }
 
 pub(crate) async fn apply_feedback(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     command: ApplyFeedback,
     now: i64,
 ) -> Result<ControlOutcome, SubscriberApplyError> {
@@ -2399,7 +2258,7 @@ pub(crate) async fn apply_feedback(
     let mut changed = existing.outcome != AttemptOutcome::Accepted;
     if changed {
         sqlx::query("UPDATE mail_attempts SET outcome='accepted',provider_message_id=?,finished_at=? WHERE attempt_id=?")
-            .bind(command.provider_message_id.as_str()).bind(now.max(existing.admitted_at.unwrap_or(now))).bind(existing.id.as_bytes().as_slice()).execute(&mut **transaction).await?;
+            .bind(command.provider_message_id.as_str()).bind(now.max(existing.admitted_at.unwrap_or(now))).bind(existing.id.as_bytes().as_slice()).execute(&mut *transaction).await?;
         if let Some(campaign) = existing.campaign {
             reconcile_campaign_acceptance(
                 transaction,
@@ -2419,7 +2278,7 @@ pub(crate) async fn apply_feedback(
 }
 
 async fn suppress_feedback_enrollment(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     existing: &Attempt,
     kind: FeedbackKind,
     now: i64,
@@ -2436,7 +2295,7 @@ async fn suppress_feedback_enrollment(
         && let Some(digest) = enrollment.digest
     {
         let suppression_count: i64 = sqlx::query_scalar("SELECT count(*) FROM mail_suppressions")
-            .fetch_one(&mut **transaction)
+            .fetch_one(&mut *transaction)
             .await?;
         if suppression_count >= MAX_ATTEMPTS && !suppressed(transaction, &digest, now).await? {
             return Err(SubscriberCommandError::InvalidValue.into());
@@ -2444,7 +2303,7 @@ async fn suppress_feedback_enrollment(
         // Only this still-current enrollment is changed. Late feedback for a
         // removed generation cannot erase a new voluntary enrollment.
         sqlx::query("INSERT INTO mail_suppressions VALUES (?,?,?,?) ON CONFLICT(mailbox_digest) DO UPDATE SET reason=CASE WHEN reason='complaint' THEN reason ELSE excluded.reason END,created_at=excluded.created_at,expires_at=max(expires_at,excluded.expires_at)")
-            .bind(digest.as_bytes().as_slice()).bind(reason).bind(now).bind(now+SUPPRESSION_RETENTION_SECONDS).execute(&mut **transaction).await?;
+            .bind(digest.as_bytes().as_slice()).bind(reason).bind(now).bind(now+SUPPRESSION_RETENTION_SECONDS).execute(&mut *transaction).await?;
         remove_enrollment(transaction, enrollment.id, now).await?;
         return Ok(true);
     }
@@ -2452,28 +2311,28 @@ async fn suppress_feedback_enrollment(
 }
 
 pub(crate) async fn quarantine_interrupted(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     now: i64,
 ) -> Result<u64, SubscriberApplyError> {
-    Ok(sqlx::query("UPDATE mail_attempts SET outcome='unknown',finished_at=max(admitted_at,?) WHERE outcome='admitted'").bind(now).execute(&mut **transaction).await?.rows_affected())
+    Ok(sqlx::query("UPDATE mail_attempts SET outcome='unknown',finished_at=max(admitted_at,?) WHERE outcome='admitted'").bind(now).execute(&mut *transaction).await?.rows_affected())
 }
 
 pub(crate) async fn quarantine_campaign_attempts(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     campaign: CampaignId,
     now: OffsetDateTime,
 ) -> Result<(), CampaignApplyError> {
     sqlx::query("UPDATE mail_attempts SET outcome='unknown',finished_at=max(admitted_at,?) WHERE campaign_id=? AND outcome='admitted'")
-        .bind(now.unix_timestamp()).bind(campaign.0.as_bytes().as_slice()).execute(&mut **transaction).await?;
+        .bind(now.unix_timestamp()).bind(campaign.0.as_bytes().as_slice()).execute(&mut *transaction).await?;
     Ok(())
 }
 
 pub(crate) async fn campaign_counts(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     campaign: CampaignId,
 ) -> Result<CampaignCounts, CampaignApplyError> {
     let (accepted,rejected,unknown):(i64,i64,i64)=sqlx::query_as("SELECT COALESCE(SUM(outcome='accepted'),0),COALESCE(SUM(outcome='rejected'),0),COALESCE(SUM(outcome IN ('unknown','admitted')),0) FROM mail_attempts WHERE campaign_id=?")
-        .bind(campaign.0.as_bytes().as_slice()).fetch_one(&mut **transaction).await?;
+        .bind(campaign.0.as_bytes().as_slice()).fetch_one(&mut *transaction).await?;
     let counts = CampaignCounts {
         accepted: accepted as u64,
         rejected: rejected as u64,
@@ -2486,16 +2345,16 @@ pub(crate) async fn campaign_counts(
 }
 
 pub(crate) async fn discard_restored_subscribers(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     restore_id: Uuid,
 ) -> Result<(), SubscriberApplyError> {
     let initialized: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM mail_control_state)")
-        .fetch_one(&mut **transaction)
+        .fetch_one(&mut *transaction)
         .await?;
     if initialized {
-        let quarantined:i64=sqlx::query_scalar("SELECT count(*) FROM mail_campaigns WHERE state='quarantined' AND json_extract(record,'$.state.reason.kind')='restore' AND json_extract(record,'$.state.reason.restore_id')=?").bind(restore_id.to_string()).fetch_one(&mut **transaction).await?;
+        let quarantined:i64=sqlx::query_scalar("SELECT count(*) FROM mail_campaigns WHERE state='quarantined' AND json_extract(record,'$.state.reason.kind')='restore' AND json_extract(record,'$.state.reason.restore_id')=?").bind(restore_id.to_string()).fetch_one(&mut *transaction).await?;
         let result = rotate_consent_epoch(transaction, quarantined as u64).await?;
-        let row=sqlx::query("SELECT audit_event_id FROM admin_audit_events WHERE action='instance.restore.accept' AND idempotency_key=?").bind(restore_id.as_bytes().as_slice()).fetch_one(&mut **transaction).await?;
+        let row=sqlx::query("SELECT audit_event_id FROM admin_audit_events WHERE action='instance.restore.accept' AND idempotency_key=?").bind(restore_id.as_bytes().as_slice()).fetch_one(&mut *transaction).await?;
         let audit = Uuid::from_slice(row.try_get("audit_event_id")?)
             .map_err(|_| SubscriberApplyError::CorruptStoredState)?;
         let mut fingerprint = CommandFingerprintBuilder::new("mail.consent.restore");
@@ -2503,20 +2362,20 @@ pub(crate) async fn discard_restored_subscribers(
         insert_reset_receipt(transaction, restore_id, audit, fingerprint.finish(), result).await?;
     }
     sqlx::query("DELETE FROM mail_suppressions")
-        .execute(&mut **transaction)
+        .execute(&mut *transaction)
         .await?;
     sqlx::query("DELETE FROM mail_daily_budget")
-        .execute(&mut **transaction)
+        .execute(&mut *transaction)
         .await?;
     Ok(())
 }
 
 pub(crate) async fn cleanup(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     now: i64,
 ) -> Result<SubscriberCleanup, SubscriberApplyError> {
     let pending=sqlx::query("SELECT enrollment_id FROM mail_enrollments WHERE state='pending' AND pending_expires_at<=? ORDER BY pending_expires_at LIMIT 100")
-        .bind(now).fetch_all(&mut **transaction).await?;
+        .bind(now).fetch_all(&mut *transaction).await?;
     let expired_enrollments = pending.len() as u64;
     for row in pending {
         remove_enrollment(
@@ -2529,7 +2388,7 @@ pub(crate) async fn cleanup(
     // Retiring recipient history must close campaign admission first; otherwise
     // deleting uniqueness evidence could authorize a second delivery.
     let campaigns=sqlx::query("SELECT DISTINCT attempt.campaign_id FROM mail_attempts AS attempt JOIN mail_campaigns AS campaign ON campaign.campaign_id=attempt.campaign_id WHERE attempt.retire_at<=? AND campaign.state IN ('queued','claimed','cancelling') LIMIT 100")
-        .bind(now).fetch_all(&mut **transaction).await?;
+        .bind(now).fetch_all(&mut *transaction).await?;
     for row in campaigns {
         let id = CampaignId(
             Uuid::from_slice(row.try_get::<&[u8], _>("campaign_id")?)
@@ -2548,12 +2407,12 @@ pub(crate) async fn cleanup(
         .await
         .map_err(campaign_error)?;
     }
-    let removed_attempts=sqlx::query("DELETE FROM mail_attempts WHERE attempt_id IN (SELECT attempt_id FROM mail_attempts WHERE retire_at<=? ORDER BY retire_at LIMIT 100)").bind(now).execute(&mut **transaction).await?.rows_affected();
-    let removed_enrollments=sqlx::query("DELETE FROM mail_enrollments WHERE enrollment_id IN (SELECT enrollment_id FROM mail_enrollments AS enrollment WHERE state='removed' AND NOT EXISTS (SELECT 1 FROM mail_attempts WHERE enrollment_id=enrollment.enrollment_id) LIMIT 100)").execute(&mut **transaction).await?.rows_affected();
-    let removed_suppressions=sqlx::query("DELETE FROM mail_suppressions WHERE mailbox_digest IN (SELECT mailbox_digest FROM mail_suppressions WHERE expires_at<=? ORDER BY expires_at LIMIT 100)").bind(now).execute(&mut **transaction).await?.rows_affected();
+    let removed_attempts=sqlx::query("DELETE FROM mail_attempts WHERE attempt_id IN (SELECT attempt_id FROM mail_attempts WHERE retire_at<=? ORDER BY retire_at LIMIT 100)").bind(now).execute(&mut *transaction).await?.rows_affected();
+    let removed_enrollments=sqlx::query("DELETE FROM mail_enrollments WHERE enrollment_id IN (SELECT enrollment_id FROM mail_enrollments AS enrollment WHERE state='removed' AND NOT EXISTS (SELECT 1 FROM mail_attempts WHERE enrollment_id=enrollment.enrollment_id) LIMIT 100)").execute(&mut *transaction).await?.rows_affected();
+    let removed_suppressions=sqlx::query("DELETE FROM mail_suppressions WHERE mailbox_digest IN (SELECT mailbox_digest FROM mail_suppressions WHERE expires_at<=? ORDER BY expires_at LIMIT 100)").bind(now).execute(&mut *transaction).await?.rows_affected();
     sqlx::query("DELETE FROM mail_daily_budget WHERE day<?")
         .bind(now.div_euclid(86_400) - 14)
-        .execute(&mut **transaction)
+        .execute(&mut *transaction)
         .await?;
     Ok(SubscriberCleanup {
         expired_enrollments,
@@ -2585,24 +2444,24 @@ mod tests {
     struct Fixture {
         root: tempfile::TempDir,
         connection: SqliteConnection,
-        store: SubscriberStore,
+        readers: SqlitePool,
+        store: database::SubscriberStore,
     }
 
     impl Fixture {
         async fn new() -> Self {
             let root = tempfile::tempdir().unwrap();
             let path = root.path().join("state/maincopy.db");
-            database::bootstrap(DatabaseConfigurationView {
+            let (boot_store, boot_writer) = database::open(DatabaseConfigurationView {
                 path: &path,
                 busy_timeout: DatabaseBusyTimeout::from_milliseconds(1000).unwrap(),
                 writer_queue_capacity: DatabaseWriterQueueCapacity::new(16).unwrap(),
                 read_pool_size: DatabaseReadPoolSize::new(2).unwrap(),
             })
             .await
-            .unwrap()
-            .close()
-            .await
             .unwrap();
+            drop(boot_store);
+            boot_writer.close().await.unwrap();
             let options = SqliteConnectOptions::new()
                 .filename(&path)
                 .foreign_keys(true);
@@ -2617,9 +2476,7 @@ mod tests {
                 .connect_with(options.read_only(true).pragma("query_only", "ON"))
                 .await
                 .unwrap();
-            let (sender, receiver) = mpsc::channel(1);
-            drop(receiver);
-            let store = SubscriberStore::new(readers, sender);
+            let store = database::SubscriberStore::read_only(readers.clone());
             let mut transaction = connection.begin().await.unwrap();
             initialize_controls(&mut transaction, [9; 32])
                 .await
@@ -2632,19 +2489,20 @@ mod tests {
             Self {
                 root,
                 connection,
+                readers,
                 store,
             }
         }
 
         async fn close(self) {
-            self.store.readers.close().await;
+            self.readers.close().await;
             self.connection.close().await.unwrap();
             self.root.close().unwrap();
         }
     }
 
     async fn observe(
-        transaction: &mut Transaction<'_, Sqlite>,
+        transaction: &mut SqliteConnection,
         now: i64,
     ) -> Result<(), SubscriberApplyError> {
         let prior = feedback_continuity(transaction, CONFIG).await?;
@@ -2709,7 +2567,7 @@ mod tests {
     }
 
     async fn enroll(
-        transaction: &mut Transaction<'_, Sqlite>,
+        transaction: &mut SqliteConnection,
         address: &str,
         digest: u8,
         now: i64,

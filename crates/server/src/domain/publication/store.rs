@@ -8,18 +8,17 @@ use markdown_compiler::{
     ContentTreeDigest, DraftStatus, PostAlias, PostId, PostRevisionDigest, PostSlug, PreviewDigest,
     SiteSnapshotDigest,
 };
-use sqlx::{Executor, FromRow, QueryBuilder, Sqlite, Transaction, error::ErrorKind};
+use sqlx::{
+    Executor, FromRow, QueryBuilder, Sqlite, SqliteConnection, SqlitePool, error::ErrorKind,
+};
 use thiserror::Error;
 use time::{OffsetDateTime, UtcOffset};
-use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::domain::mail::{campaign::CampaignContent, store::queue_article_notification};
 use crate::domain::sharing::{store::queue_teaser, teaser::Teaser};
 
-use crate::database::store::{
-    DatabaseAdmissionError, DatabaseCommandError, DatabaseMutationError, Mutation, MutationSender,
-};
+use crate::database::DatabaseCommandError;
 
 use super::{
     ActivationBlockReason, CanonicalPublication, CanonicalPublicationStatus,
@@ -34,7 +33,7 @@ const ROUTE_VALIDATION_BATCH_SIZE: i64 = 500;
 /// Other capabilities may approve only the exact currently public revision and
 /// site they reviewed. The sole writer checks this with the approval mutation.
 pub(crate) async fn matches_publication_review(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     post_id: &PostId,
     revision: &PostRevisionDigest,
     site: &SiteHead,
@@ -51,7 +50,7 @@ pub(crate) async fn matches_publication_review(
     .bind(post_id.as_uuid().as_bytes().as_slice())
     .bind(post_id.as_uuid().as_bytes().as_slice())
     .bind(revision.as_bytes().as_slice())
-    .fetch_one(&mut **transaction)
+    .fetch_one(&mut *transaction)
     .await
     .map_err(PublicationMutationError::Operation)
 }
@@ -133,14 +132,6 @@ pub(crate) enum ReleaseApplyError {
     CorruptStoredState,
 }
 
-#[derive(Debug, Error)]
-pub(crate) enum ReleaseMutationError {
-    #[error(transparent)]
-    Admission(#[from] DatabaseAdmissionError),
-    #[error(transparent)]
-    Command(#[from] ReleaseCommandError),
-}
-
 #[derive(FromRow)]
 struct ReleaseOperationRow {
     publication_id: Vec<u8>,
@@ -175,7 +166,7 @@ impl ReleaseOperationRow {
 }
 
 pub(crate) async fn change_release(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     command: ChangeRelease,
 ) -> Result<ReleaseChangeReceipt, ReleaseApplyError> {
     let expected_version =
@@ -218,10 +209,10 @@ pub(crate) async fn change_release(
     sqlx::query("UPDATE canonical_publications SET approved_scheduled_at_ns = COALESCE(approved_scheduled_at_ns, scheduled_at_ns), state = ?, version = ?, scheduled_at_ns = ? WHERE publication_id = ? AND version = ?")
         .bind(match changed.state { CanonicalState::Scheduled => "scheduled", CanonicalState::Cancelled => "cancelled", _ => return Err(ReleaseApplyError::CorruptStoredState) })
         .bind(result_version).bind(i64::try_from(changed.scheduled_at.unix_timestamp_nanos()).map_err(|_| ReleaseApplyError::CorruptStoredState)?)
-        .bind(command.publication_id.as_bytes().as_slice()).bind(expected_version).execute(&mut **transaction).await?;
+        .bind(command.publication_id.as_bytes().as_slice()).bind(expected_version).execute(&mut *transaction).await?;
     sqlx::query("INSERT INTO release_operations (operation_id, publication_id, expected_version, kind, scheduled_at_ns, result_version, created_at_ns) VALUES (?, ?, ?, ?, ?, ?, ?)")
         .bind(command.operation_id.as_bytes().as_slice()).bind(command.publication_id.as_bytes().as_slice()).bind(expected_version)
-        .bind(kind).bind(scheduled_at_ns).bind(result_version).bind(now_ns).execute(&mut **transaction).await?;
+        .bind(kind).bind(scheduled_at_ns).bind(result_version).bind(now_ns).execute(&mut *transaction).await?;
     Ok(ReleaseChangeReceipt {
         operation_id: command.operation_id,
         publication_id: command.publication_id,
@@ -232,7 +223,7 @@ pub(crate) async fn change_release(
 
 /// Resolve a repeated operation before checking the release's current version.
 async fn replay_release_change(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     command: &ChangeRelease,
     expected_version: i64,
     kind: &str,
@@ -240,7 +231,7 @@ async fn replay_release_change(
 ) -> Result<Option<ReleaseChangeReceipt>, ReleaseApplyError> {
     let previous = sqlx::query_as::<_, ReleaseOperationRow>(
         "SELECT publication_id, expected_version, kind, scheduled_at_ns, result_version FROM release_operations WHERE operation_id = ?"
-    ).bind(command.operation_id.as_bytes().as_slice()).fetch_optional(&mut **transaction).await?;
+    ).bind(command.operation_id.as_bytes().as_slice()).fetch_optional(&mut *transaction).await?;
     if let Some(previous) = previous {
         if previous.publication_id != command.publication_id.as_bytes()
             || previous.expected_version != expected_version
@@ -293,24 +284,15 @@ fn release_apply_load_error(error: PublicationMutationError) -> ReleaseApplyErro
     }
 }
 
-/// Publication queries and mutations backed by Maincopy's database.
-#[derive(Clone)]
-pub(crate) struct PublicationStore {
-    readers: sqlx::SqlitePool,
-    mutations: MutationSender,
-}
+/// Pure SQL queries and mutations for publications and releases.
+#[derive(Clone, Default)]
+pub(crate) struct PublicationSql;
 
-impl PublicationStore {
-    pub(crate) const fn new(readers: sqlx::SqlitePool, mutations: mpsc::Sender<Mutation>) -> Self {
-        Self {
-            readers,
-            mutations: MutationSender::new(mutations),
-        }
-    }
-
+impl PublicationSql {
     /// Checks permanent route ownership before the coordinator swaps public visibility.
     pub(crate) async fn ensure_routes_available(
         &self,
+        readers: &SqlitePool,
         stable_post_id: &PostId,
         slug: &PostSlug,
         aliases: &[PostAlias],
@@ -321,7 +303,7 @@ impl PublicationStore {
             .iter()
             .map(|route| (route.as_str(), *route))
             .collect();
-        let mut transaction = self.readers.begin().await?;
+        let mut transaction = readers.begin().await?;
         for routes in routes.chunks(ROUTE_OWNERSHIP_QUERY_BATCH_SIZE) {
             let mut query = QueryBuilder::<Sqlite>::new(
                 "SELECT route, stable_post_id FROM publication_routes WHERE route IN (",
@@ -352,8 +334,9 @@ impl PublicationStore {
     /// Loads the exact durable publication view used to build the startup snapshot.
     pub(crate) async fn startup_snapshot_state(
         &self,
+        readers: &SqlitePool,
     ) -> Result<StartupSnapshotState, StartupSnapshotLoadError> {
-        let mut transaction = self.readers.begin().await?;
+        let mut transaction = readers.begin().await?;
         let reload_states: Vec<String> =
             sqlx::query_scalar("SELECT state FROM reload_operations ORDER BY reload_operation_id")
                 .fetch_all(&mut *transaction)
@@ -435,6 +418,7 @@ impl PublicationStore {
     /// Includes blocked approvals, which retain inputs until explicit retry or cancellation.
     pub(crate) async fn retained_release_inputs(
         &self,
+        readers: &SqlitePool,
     ) -> Result<Vec<RetainedReleaseInput>, StartupSnapshotLoadError> {
         let mut query = QueryBuilder::<Sqlite>::new("SELECT * FROM (");
         query
@@ -442,7 +426,7 @@ impl PublicationStore {
             .push(") WHERE state IN ('scheduled', 'activating', 'blocked') LIMIT 10001");
         let rows = query
             .build_query_as::<CanonicalPublicationRow>()
-            .fetch_all(&self.readers)
+            .fetch_all(readers)
             .await?;
         if rows.len() > MAX_STARTUP_POST_REVISIONS {
             return Err(StartupSnapshotLoadError::TooManyRetainedReleases);
@@ -460,44 +444,29 @@ impl PublicationStore {
             .collect()
     }
 
-    /// Installs a fully built startup snapshot through the sole writer task.
     pub(crate) async fn install_startup_snapshot(
         &self,
+        conn: &mut SqliteConnection,
         command: InstallStartupSnapshot,
-    ) -> Result<SiteHead, DatabaseMutationError> {
-        self.mutations
-            .send(
-                |respond_to| Mutation::InstallStartupSnapshot {
-                    command,
-                    respond_to,
-                },
-                DatabaseCommandError::OutcomeUnknown,
-            )
-            .await
+    ) -> Result<SiteHead, StartupSnapshotMutationError> {
+        install_startup(conn, command).await
     }
 
-    /// Records one compiler-produced preview candidate through the sole writer task.
     pub(crate) async fn index_content_catalog(
         &self,
+        conn: &mut SqliteConnection,
         command: IndexContentCatalog,
-    ) -> Result<(), DatabaseMutationError> {
-        self.mutations
-            .send(
-                |respond_to| Mutation::IndexContentCatalog {
-                    command,
-                    respond_to,
-                },
-                DatabaseCommandError::OutcomeUnknown,
-            )
-            .await
+    ) -> Result<(), StartupSnapshotMutationError> {
+        index_content_catalog(conn, command).await
     }
 
     /// Replays a previously accepted immediate-publication request before catalog resolution.
     pub(crate) async fn publish_now_replay(
         &self,
+        readers: &SqlitePool,
         command: LookupPublishNow,
     ) -> Result<Option<PublishNowState>, PublishNowLookupError> {
-        let mut transaction = self.readers.begin().await?;
+        let mut transaction = readers.begin().await?;
         let stored = sqlx::query_as::<_, CanonicalPublicationRow>(LOAD_CANONICAL_BY_CREATION_KEY)
             .bind(command.creation_key.0.as_bytes().as_slice())
             .fetch_optional(&mut *transaction)
@@ -518,11 +487,12 @@ impl PublicationStore {
     /// Loads a durable release, including terminal outcomes, for administration.
     pub(crate) async fn release(
         &self,
+        readers: &SqlitePool,
         publication_id: Uuid,
     ) -> Result<Option<ReleaseView>, ReleaseLoadError> {
         let row = sqlx::query_as::<_, CanonicalPublicationRow>(LOAD_CANONICAL_BY_PUBLICATION_ID)
             .bind(publication_id.as_bytes().as_slice())
-            .fetch_optional(&self.readers)
+            .fetch_optional(readers)
             .await?;
         row.map(decode_release).transpose()
     }
@@ -530,6 +500,7 @@ impl PublicationStore {
     /// Reads one bounded page in stable identifier order.
     pub(crate) async fn releases(
         &self,
+        readers: &SqlitePool,
         after: Option<Uuid>,
     ) -> Result<Vec<ReleaseView>, ReleaseLoadError> {
         let mut query = QueryBuilder::<Sqlite>::new("SELECT * FROM (");
@@ -542,7 +513,7 @@ impl PublicationStore {
         query.push(" ORDER BY publication_id LIMIT 101");
         query
             .build_query_as::<CanonicalPublicationRow>()
-            .fetch_all(&self.readers)
+            .fetch_all(readers)
             .await?
             .into_iter()
             .map(decode_release)
@@ -551,26 +522,20 @@ impl PublicationStore {
 
     pub(crate) async fn change_release(
         &self,
+        conn: &mut SqliteConnection,
         command: ChangeRelease,
-    ) -> Result<ReleaseChangeReceipt, ReleaseMutationError> {
-        self.mutations
-            .send(
-                |respond_to| Mutation::ChangeRelease {
-                    command,
-                    respond_to,
-                },
-                ReleaseCommandError::OutcomeUnknown,
-            )
-            .await
+    ) -> Result<ReleaseChangeReceipt, ReleaseApplyError> {
+        change_release(conn, command).await
     }
 
     pub(crate) async fn scheduled_release(
         &self,
+        readers: &SqlitePool,
         publication_id: Uuid,
     ) -> Result<Option<ScheduledPublication>, ReleaseLoadError> {
         let row = sqlx::query_as::<_, CanonicalPublicationRow>(LOAD_CANONICAL_BY_PUBLICATION_ID)
             .bind(publication_id.as_bytes().as_slice())
-            .fetch_optional(&self.readers)
+            .fetch_optional(readers)
             .await?;
         let Some(row) = row else {
             return Ok(None);
@@ -590,11 +555,12 @@ impl PublicationStore {
 
     pub(crate) async fn blocked_release(
         &self,
+        readers: &SqlitePool,
         publication_id: Uuid,
     ) -> Result<Option<BlockedPublication>, ReleaseLoadError> {
         let row = sqlx::query_as::<_, CanonicalPublicationRow>(LOAD_CANONICAL_BY_PUBLICATION_ID)
             .bind(publication_id.as_bytes().as_slice())
-            .fetch_optional(&self.readers)
+            .fetch_optional(readers)
             .await?;
         let Some(row) = row else {
             return Ok(None);
@@ -616,26 +582,20 @@ impl PublicationStore {
 
     pub(crate) async fn block_scheduled(
         &self,
+        conn: &mut SqliteConnection,
         command: BlockScheduled,
-    ) -> Result<(), DatabaseMutationError> {
-        self.mutations
-            .send(
-                |respond_to| Mutation::BlockScheduled {
-                    command,
-                    respond_to,
-                },
-                DatabaseCommandError::OutcomeUnknown,
-            )
-            .await
+    ) -> Result<(), PublicationMutationError> {
+        block_scheduled(conn, command).await
     }
 
     pub(crate) async fn release_operation(
         &self,
+        readers: &SqlitePool,
         operation_id: Uuid,
     ) -> Result<Option<ReleaseChangeReceipt>, ReleaseLoadError> {
         let row = sqlx::query_as::<_, ReleaseOperationRow>(
             "SELECT publication_id, expected_version, kind, scheduled_at_ns, result_version FROM release_operations WHERE operation_id = ?"
-        ).bind(operation_id.as_bytes().as_slice()).fetch_optional(&self.readers).await?;
+        ).bind(operation_id.as_bytes().as_slice()).fetch_optional(readers).await?;
         row.map(|row| {
             row.receipt(operation_id)
                 .map_err(|_| ReleaseLoadError::InvalidOperation)
@@ -646,9 +606,10 @@ impl PublicationStore {
     /// Replays a previously accepted scheduled approval before catalog resolution.
     pub(crate) async fn schedule_publication_replay(
         &self,
+        readers: &SqlitePool,
         command: LookupSchedulePublication,
     ) -> Result<Option<SchedulePublicationReplay>, SchedulePublicationLookupError> {
-        let mut transaction = self.readers.begin().await?;
+        let mut transaction = readers.begin().await?;
         let stored = sqlx::query_as::<_, CanonicalPublicationRow>(LOAD_CANONICAL_BY_CREATION_KEY)
             .bind(command.creation_key.0.as_bytes().as_slice())
             .fetch_optional(&mut *transaction)
@@ -666,44 +627,29 @@ impl PublicationStore {
         Ok(Some(scheduled))
     }
 
-    /// Creates and claims one immediate canonical publication.
     pub(crate) async fn begin_publish_now(
         &self,
+        conn: &mut SqliteConnection,
         command: BeginPublishNow,
-    ) -> Result<PublishNowState, DatabaseMutationError> {
-        self.mutations
-            .send(
-                |respond_to| Mutation::BeginPublishNow {
-                    command,
-                    respond_to,
-                },
-                DatabaseCommandError::OutcomeUnknown,
-            )
-            .await
+    ) -> Result<PublishNowState, PublicationMutationError> {
+        begin_publish_now(conn, command).await
     }
 
-    /// Persists one exact future publication approval.
     pub(crate) async fn schedule_publication(
         &self,
+        conn: &mut SqliteConnection,
         command: SchedulePublication,
-    ) -> Result<ScheduledPublication, DatabaseMutationError> {
-        self.mutations
-            .send(
-                |respond_to| Mutation::SchedulePublication {
-                    command,
-                    respond_to,
-                },
-                DatabaseCommandError::OutcomeUnknown,
-            )
-            .await
+    ) -> Result<ScheduledPublication, PublicationMutationError> {
+        schedule_publication(conn, command).await
     }
 
     /// Returns the earliest exact revision waiting for scheduled activation.
     pub(crate) async fn next_scheduled_publication(
         &self,
+        readers: &SqlitePool,
     ) -> Result<Option<ScheduledPublication>, StartupSnapshotLoadError> {
         let rows = sqlx::query_as::<_, CanonicalPublicationRow>(LOAD_CANONICAL_PUBLICATIONS)
-            .fetch_all(&self.readers)
+            .fetch_all(readers)
             .await?;
         let mut scheduled = Vec::new();
         for row in rows {
@@ -728,36 +674,20 @@ impl PublicationStore {
         Ok(scheduled.into_iter().next())
     }
 
-    /// Claims one due scheduled approval for canonical activation.
     pub(crate) async fn begin_scheduled_activation(
         &self,
+        conn: &mut SqliteConnection,
         command: BeginScheduledActivation,
-    ) -> Result<BegunPublication, DatabaseMutationError> {
-        self.mutations
-            .send(
-                |respond_to| Mutation::BeginScheduledActivation {
-                    command,
-                    respond_to,
-                },
-                DatabaseCommandError::OutcomeUnknown,
-            )
-            .await
+    ) -> Result<BegunPublication, PublicationMutationError> {
+        begin_scheduled_activation(conn, command).await
     }
 
-    /// Commits a snapshot-visible canonical activation.
     pub(crate) async fn finish_publication(
         &self,
+        conn: &mut SqliteConnection,
         command: FinishPublication,
-    ) -> Result<FinishedPublication, DatabaseMutationError> {
-        self.mutations
-            .send(
-                |respond_to| Mutation::FinishPublication {
-                    command,
-                    respond_to,
-                },
-                DatabaseCommandError::OutcomeUnknown,
-            )
-            .await
+    ) -> Result<FinishedPublication, PublicationMutationError> {
+        finish_publication(conn, command).await
     }
 }
 
@@ -812,16 +742,12 @@ pub(crate) struct InstallStartupSnapshot {
     pub posts: Vec<ObservedPostRevision>,
 }
 
-pub(crate) type InstallStartupSnapshotResult = Result<SiteHead, DatabaseCommandError>;
-
 /// One validated preview candidate whose revisions must be retained for approval.
 pub(crate) struct IndexContentCatalog {
     pub observed_at: OffsetDateTime,
     pub source_commit: Option<SourceCommit>,
     pub posts: Vec<ObservedPostRevision>,
 }
-
-pub(crate) type IndexContentCatalogResult = Result<(), DatabaseCommandError>;
 
 /// One exact request to create and immediately claim a publication.
 pub(crate) struct BeginPublishNow {
@@ -974,11 +900,6 @@ pub(crate) struct FinishedPublication {
     pub site: SiteHead,
     pub accepted_preview_digest: PreviewDigest,
 }
-
-pub(crate) type BeginPublishNowResult = Result<PublishNowState, DatabaseCommandError>;
-pub(crate) type SchedulePublicationResult = Result<ScheduledPublication, DatabaseCommandError>;
-pub(crate) type BeginScheduledActivationResult = Result<BegunPublication, DatabaseCommandError>;
-pub(crate) type FinishPublicationResult = Result<FinishedPublication, DatabaseCommandError>;
 
 const LOAD_SITE_HEAD: &str = "SELECT \
     state.current_site_digest AS current_site_digest, \
@@ -1145,7 +1066,7 @@ struct PublicationRouteClaimRow {
 }
 
 async fn validate_publication_route_claims(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
 ) -> Result<(), StartupSnapshotLoadError> {
     let mut after: Option<String> = None;
     loop {
@@ -1158,7 +1079,7 @@ async fn validate_publication_route_claims(
                 )
                 .bind(after)
                 .bind(ROUTE_VALIDATION_BATCH_SIZE)
-                .fetch_all(&mut **transaction)
+                .fetch_all(&mut *transaction)
                 .await?
             }
             None => {
@@ -1167,7 +1088,7 @@ async fn validate_publication_route_claims(
                      FROM publication_routes ORDER BY route LIMIT ?",
                 )
                 .bind(ROUTE_VALIDATION_BATCH_SIZE)
-                .fetch_all(&mut **transaction)
+                .fetch_all(&mut *transaction)
                 .await?
             }
         };
@@ -1802,11 +1723,11 @@ impl CommandIdempotencyKey {
 }
 
 pub(crate) async fn install_startup(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     mut command: InstallStartupSnapshot,
 ) -> Result<SiteHead, StartupSnapshotMutationError> {
     let activated_at_ns = validate_startup_command(&mut command)?;
-    let actual = load_site_head(&mut **transaction)
+    let actual = load_site_head(&mut *transaction)
         .await
         .map_err(StartupSnapshotMutationError::from_load)?;
     let unchanged = actual
@@ -1857,7 +1778,7 @@ pub(crate) async fn install_startup(
 /// This operation deliberately does not alter the canonical publication ledger,
 /// publication route claims, retained public snapshots, or the durable site head.
 pub(crate) async fn index_content_catalog(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     command: IndexContentCatalog,
 ) -> Result<(), StartupSnapshotMutationError> {
     let mut snapshot = InstallStartupSnapshot {
@@ -1898,7 +1819,7 @@ fn validate_startup_command(
 }
 
 async fn retain_candidate_site_revision(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     command: &InstallStartupSnapshot,
     current: Option<&SiteHead>,
     version: u64,
@@ -1916,7 +1837,7 @@ async fn retain_candidate_site_revision(
 }
 
 async fn retain_site_revision(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     candidate: &SiteSnapshotDigest,
     source_commit: Option<&SourceCommit>,
     current: Option<&SiteHead>,
@@ -1929,7 +1850,7 @@ async fn retain_site_revision(
         "SELECT version, source_commit FROM site_revisions WHERE site_revision_digest = ?",
     )
     .bind(candidate.as_bytes().as_slice())
-    .fetch_optional(&mut **transaction)
+    .fetch_optional(&mut *transaction)
     .await
     .map_err(StartupSnapshotMutationError::Operation)?;
     if let Some((retained_version, source_commit)) = retained {
@@ -1953,7 +1874,7 @@ async fn retain_site_revision(
         .bind(stored_version)
         .bind(activated_at_ns)
         .bind(source_commit.map(SourceCommit::as_bytes))
-        .execute(&mut **transaction)
+        .execute(&mut *transaction)
         .await
         .map_err(StartupSnapshotMutationError::Operation)?;
     }
@@ -1965,7 +1886,7 @@ fn retained_revision_precedes_current(current: Option<&SiteHead>, retained_versi
 }
 
 async fn advance_site_head(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     current: Option<&SiteHead>,
     candidate: &SiteSnapshotDigest,
     version: u64,
@@ -1980,7 +1901,7 @@ async fn advance_site_head(
             )
             .bind(candidate.as_bytes().as_slice())
             .bind(stored_version)
-            .execute(&mut **transaction)
+            .execute(&mut *transaction)
             .await
             .map_err(StartupSnapshotMutationError::Operation)?;
         }
@@ -1997,7 +1918,7 @@ async fn advance_site_head(
             .bind(stored_version)
             .bind(expected.digest.as_bytes().as_slice())
             .bind(expected_version)
-            .execute(&mut **transaction)
+            .execute(&mut *transaction)
             .await
             .map_err(StartupSnapshotMutationError::Operation)?;
             if updated.rows_affected() != 1 {
@@ -2011,7 +1932,7 @@ async fn advance_site_head(
 }
 
 async fn record_observed_posts(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     command: &InstallStartupSnapshot,
     first_observed_at_ns: i64,
 ) -> Result<(), StartupSnapshotMutationError> {
@@ -2039,7 +1960,7 @@ async fn record_observed_posts(
         .bind(first_observed_at_ns)
         .bind(post.slug.as_str())
         .bind(command.source_commit.as_ref().map(SourceCommit::as_bytes))
-        .execute(&mut **transaction)
+        .execute(&mut *transaction)
         .await
         .map_err(StartupSnapshotMutationError::Operation)?;
         if inserted.rows_affected() == 0 {
@@ -2049,7 +1970,7 @@ async fn record_observed_posts(
             )
             .bind(stable_post_id.as_slice())
             .bind(post.revision_digest.as_bytes().as_slice())
-            .fetch_optional(&mut **transaction)
+            .fetch_optional(&mut *transaction)
             .await
             .map_err(StartupSnapshotMutationError::Operation)?;
             if stored
@@ -2086,7 +2007,7 @@ impl StartupSnapshotMutationError {
 }
 
 pub(crate) async fn schedule_publication(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     command: SchedulePublication,
 ) -> Result<ScheduledPublication, PublicationMutationError> {
     validate_publication_routes(&command.slug, &command.aliases)
@@ -2124,7 +2045,7 @@ pub(crate) async fn schedule_publication(
         };
     }
 
-    let actual = load_site_head(&mut **transaction)
+    let actual = load_site_head(&mut *transaction)
         .await
         .map_err(PublicationMutationError::from_load)?;
     if actual.as_ref() != Some(&command.expected_site)
@@ -2177,7 +2098,7 @@ pub(crate) async fn schedule_publication(
     .bind(command.creation_key.0.as_bytes().as_slice())
     .bind(command.content_digest.as_bytes().as_slice())
     .bind(command.accepted_preview_digest.as_bytes().as_slice())
-    .execute(&mut **transaction)
+    .execute(&mut *transaction)
     .await
     .map_err(PublicationMutationError::insert_sql)?;
     reserve_publication_routes(
@@ -2199,7 +2120,7 @@ pub(crate) async fn schedule_publication(
 }
 
 pub(crate) async fn block_scheduled(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     command: BlockScheduled,
 ) -> Result<(), PublicationMutationError> {
     let stored = load_canonical_by_id(transaction, command.publication_id)
@@ -2227,12 +2148,12 @@ pub(crate) async fn block_scheduled(
         ActivationBlockReason::PreviewChanged => "preview_changed",
     };
     sqlx::query("UPDATE canonical_publications SET state = 'blocked', version = ?, activation_at_ns = ?, block_reason = ? WHERE publication_id = ?")
-        .bind(version).bind(now).bind(reason).bind(command.publication_id.as_bytes().as_slice()).execute(&mut **transaction).await.map_err(PublicationMutationError::Operation)?;
+        .bind(version).bind(now).bind(reason).bind(command.publication_id.as_bytes().as_slice()).execute(&mut *transaction).await.map_err(PublicationMutationError::Operation)?;
     Ok(())
 }
 
 pub(crate) async fn begin_scheduled_activation(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     command: BeginScheduledActivation,
 ) -> Result<BegunPublication, PublicationMutationError> {
     let stored = load_canonical_by_id(transaction, command.publication_id)
@@ -2256,7 +2177,7 @@ pub(crate) async fn begin_scheduled_activation(
             DatabaseCommandError::Rejected,
         ));
     }
-    let actual = load_site_head(&mut **transaction)
+    let actual = load_site_head(&mut *transaction)
         .await
         .map_err(PublicationMutationError::from_load)?;
     if actual.as_ref() != Some(&command.expected_site)
@@ -2273,7 +2194,7 @@ pub(crate) async fn begin_scheduled_activation(
          )",
     )
     .bind(command.publication_id.as_bytes().as_slice())
-    .fetch_one(&mut **transaction)
+    .fetch_one(&mut *transaction)
     .await
     .map_err(PublicationMutationError::Operation)?;
     if another_activation {
@@ -2312,7 +2233,7 @@ pub(crate) async fn begin_scheduled_activation(
     .bind(prior_state)
     .bind(expected_version)
     .bind(activation_at_ns)
-    .execute(&mut **transaction)
+    .execute(&mut *transaction)
     .await
     .map_err(PublicationMutationError::Operation)?;
     if updated.rows_affected() != 1 {
@@ -2324,7 +2245,7 @@ pub(crate) async fn begin_scheduled_activation(
     if let ActivationIntent::Retry { operation_id } = command.intent {
         sqlx::query("INSERT INTO release_operations (operation_id, publication_id, expected_version, kind, scheduled_at_ns, result_version, created_at_ns) VALUES (?, ?, ?, 'retry', NULL, ?, ?)")
             .bind(operation_id.as_bytes().as_slice()).bind(command.publication_id.as_bytes().as_slice())
-            .bind(expected_version).bind(version).bind(activation_at_ns).execute(&mut **transaction).await.map_err(PublicationMutationError::insert_sql)?;
+            .bind(expected_version).bind(version).bind(activation_at_ns).execute(&mut *transaction).await.map_err(PublicationMutationError::insert_sql)?;
     }
 
     Ok(BegunPublication {
@@ -2365,14 +2286,14 @@ fn claim_release_activation(
 }
 
 pub(crate) async fn begin_publish_now(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     command: BeginPublishNow,
 ) -> Result<PublishNowState, PublicationMutationError> {
     if let Some(stored) = load_canonical_by_creation_key(transaction, command.creation_key).await? {
         return replay_publish_now(transaction, stored, &command).await;
     }
 
-    let actual = load_site_head(&mut **transaction)
+    let actual = load_site_head(&mut *transaction)
         .await
         .map_err(PublicationMutationError::from_load)?;
     if actual.as_ref() != Some(&command.expected_site)
@@ -2425,7 +2346,7 @@ pub(crate) async fn begin_publish_now(
     .bind(command.candidate_site_digest.as_bytes().as_slice())
     .bind(command.content_digest.as_bytes().as_slice())
     .bind(command.accepted_preview_digest.as_bytes().as_slice())
-    .execute(&mut **transaction)
+    .execute(&mut *transaction)
     .await
     .map_err(PublicationMutationError::insert_sql)?;
 
@@ -2440,7 +2361,7 @@ pub(crate) async fn begin_publish_now(
 }
 
 async fn require_new_publication_candidate(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     command: &BeginPublishNow,
 ) -> Result<(), PublicationMutationError> {
     let retained_candidate: bool = sqlx::query_scalar(
@@ -2449,7 +2370,7 @@ async fn require_new_publication_candidate(
          )",
     )
     .bind(command.candidate_site_digest.as_bytes().as_slice())
-    .fetch_one(&mut **transaction)
+    .fetch_one(&mut *transaction)
     .await
     .map_err(PublicationMutationError::Operation)?;
     if retained_candidate {
@@ -2468,7 +2389,7 @@ async fn require_new_publication_candidate(
     let activating: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM canonical_publications WHERE state = 'activating')",
     )
-    .fetch_one(&mut **transaction)
+    .fetch_one(&mut *transaction)
     .await
     .map_err(PublicationMutationError::Operation)?;
     if activating {
@@ -2481,7 +2402,7 @@ async fn require_new_publication_candidate(
 }
 
 async fn require_publishable_revision(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     post_id: &PostId,
     revision: &PostRevisionDigest,
 ) -> Result<(), PublicationMutationError> {
@@ -2491,7 +2412,7 @@ async fn require_publishable_revision(
     )
     .bind(post_id.as_uuid().as_bytes().as_slice())
     .bind(revision.as_bytes().as_slice())
-    .fetch_optional(&mut **transaction)
+    .fetch_optional(&mut *transaction)
     .await
     .map_err(PublicationMutationError::Operation)?;
     match status.as_deref() {
@@ -2508,7 +2429,7 @@ async fn require_publishable_revision(
 }
 
 async fn require_no_pending_publication(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     post_id: &PostId,
 ) -> Result<(), PublicationMutationError> {
     let active_for_post: bool = sqlx::query_scalar(
@@ -2519,7 +2440,7 @@ async fn require_no_pending_publication(
          )",
     )
     .bind(post_id.as_uuid().as_bytes().as_slice())
-    .fetch_one(&mut **transaction)
+    .fetch_one(&mut *transaction)
     .await
     .map_err(PublicationMutationError::Operation)?;
     if active_for_post {
@@ -2531,12 +2452,12 @@ async fn require_no_pending_publication(
 }
 
 async fn load_canonical_by_creation_key(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     creation_key: CommandIdempotencyKey,
 ) -> Result<Option<StoredCanonicalPublication>, PublicationMutationError> {
     sqlx::query_as::<_, CanonicalPublicationRow>(LOAD_CANONICAL_BY_CREATION_KEY)
         .bind(creation_key.0.as_bytes().as_slice())
-        .fetch_optional(&mut **transaction)
+        .fetch_optional(&mut *transaction)
         .await
         .map_err(PublicationMutationError::Operation)?
         .map(decode_canonical_publication)
@@ -2582,7 +2503,7 @@ fn validate_schedule_publication_fingerprint(
 }
 
 async fn load_replayed_schedule_publication(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     stored: StoredCanonicalPublication,
 ) -> Result<SchedulePublicationReplay, SchedulePublicationLookupError> {
     match stored.status {
@@ -2630,7 +2551,7 @@ async fn load_replayed_schedule_publication(
 }
 
 async fn load_replayed_publish_now(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     stored: StoredCanonicalPublication,
 ) -> Result<PublishNowState, PublishNowLookupError> {
     let candidate_site_digest = stored
@@ -2640,7 +2561,7 @@ async fn load_replayed_publish_now(
     let accepted_preview_digest = stored.accepted_preview_digest;
     match stored.status {
         CanonicalPublicationStatus::Activating(publication) => {
-            let site = load_site_head(&mut **transaction)
+            let site = load_site_head(&mut *transaction)
                 .await
                 .map_err(PublishNowLookupError::from_load)?
                 .ok_or(PublishNowLookupError::InvalidStoredState)?;
@@ -2682,7 +2603,7 @@ async fn load_replayed_publish_now(
 }
 
 async fn load_completed_publication(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     publication_id: Uuid,
     publication: &CanonicalPublicationView,
     activation_site_digest: Option<&SiteSnapshotDigest>,
@@ -2708,12 +2629,12 @@ async fn load_completed_publication(
 }
 
 async fn load_canonical_by_id(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     publication_id: Uuid,
 ) -> Result<Option<StoredCanonicalPublication>, PublicationMutationError> {
     sqlx::query_as::<_, CanonicalPublicationRow>(LOAD_CANONICAL_BY_PUBLICATION_ID)
         .bind(publication_id.as_bytes().as_slice())
-        .fetch_optional(&mut **transaction)
+        .fetch_optional(&mut *transaction)
         .await
         .map_err(PublicationMutationError::Operation)?
         .map(decode_canonical_publication)
@@ -2722,7 +2643,7 @@ async fn load_canonical_by_id(
 }
 
 async fn replay_publish_now(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     stored: StoredCanonicalPublication,
     command: &BeginPublishNow,
 ) -> Result<PublishNowState, PublicationMutationError> {
@@ -2746,7 +2667,7 @@ async fn replay_publish_now(
 
     match stored.status {
         CanonicalPublicationStatus::Activating(publication) => {
-            let site = load_site_head(&mut **transaction)
+            let site = load_site_head(&mut *transaction)
                 .await
                 .map_err(PublicationMutationError::from_load)?
                 .ok_or(PublicationMutationError::CorruptStoredState)?;
@@ -2786,7 +2707,7 @@ async fn replay_publish_now(
 }
 
 pub(crate) async fn finish_publication(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     command: FinishPublication,
 ) -> Result<FinishedPublication, PublicationMutationError> {
     i64::try_from(command.expected_publication_version)
@@ -2838,7 +2759,7 @@ pub(crate) async fn finish_publication(
 }
 
 async fn finish_retry(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     publication_id: Uuid,
     publication: CanonicalPublication<canonical::Published>,
     accepted_preview_digest: PreviewDigest,
@@ -2862,7 +2783,7 @@ async fn finish_retry(
 }
 
 async fn finish_activation(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     publication_id: Uuid,
     publication: CanonicalPublication<canonical::Activating>,
     accepted_preview_digest: PreviewDigest,
@@ -2873,7 +2794,7 @@ async fn finish_activation(
             DatabaseCommandError::Rejected,
         ));
     }
-    let actual = load_site_head(&mut **transaction)
+    let actual = load_site_head(&mut *transaction)
         .await
         .map_err(PublicationMutationError::from_load)?;
     if actual.as_ref() != Some(&command.expected_site) {
@@ -2956,7 +2877,7 @@ async fn finish_activation(
 }
 
 async fn supersede_current_publication(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     replacing_publication_id: Uuid,
     replacement: &CanonicalPublicationView,
 ) -> Result<(), PublicationMutationError> {
@@ -2966,7 +2887,7 @@ async fn supersede_current_publication(
     )
     .bind(replacement.stable_post_id.as_uuid().as_bytes().as_slice())
     .bind(replacing_publication_id.as_bytes().as_slice())
-    .fetch_all(&mut **transaction)
+    .fetch_all(&mut *transaction)
     .await
     .map_err(PublicationMutationError::Operation)?;
     if rows.len() > 1 {
@@ -2992,7 +2913,7 @@ async fn supersede_current_publication(
     .bind(next_version)
     .bind(publication_id)
     .bind(i64::try_from(version).expect("validated publication version fits in i64"))
-    .execute(&mut **transaction)
+    .execute(&mut *transaction)
     .await
     .map_err(PublicationMutationError::Operation)?;
     if updated.rows_affected() != 1 {
@@ -3004,7 +2925,7 @@ async fn supersede_current_publication(
 }
 
 async fn advance_owned_routes(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     replacement: &CanonicalPublicationView,
 ) -> Result<(), PublicationMutationError> {
     sqlx::query(
@@ -3013,14 +2934,14 @@ async fn advance_owned_routes(
     )
     .bind(replacement.pinned_post_digest.as_bytes().as_slice())
     .bind(replacement.stable_post_id.as_uuid().as_bytes().as_slice())
-    .execute(&mut **transaction)
+    .execute(&mut *transaction)
     .await
     .map_err(PublicationMutationError::Operation)?;
     Ok(())
 }
 
 async fn retain_new_publication_site_revision(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     candidate: &SiteSnapshotDigest,
     source_commit: Option<&SourceCommit>,
     version: u64,
@@ -3032,7 +2953,7 @@ async fn retain_new_publication_site_revision(
          )",
     )
     .bind(candidate.as_bytes().as_slice())
-    .fetch_one(&mut **transaction)
+    .fetch_one(&mut *transaction)
     .await
     .map_err(PublicationMutationError::Operation)?;
     if retained {
@@ -3049,14 +2970,14 @@ async fn retain_new_publication_site_revision(
     .bind(version)
     .bind(activated_at_ns)
     .bind(source_commit.map(SourceCommit::as_bytes))
-    .execute(&mut **transaction)
+    .execute(&mut *transaction)
     .await
     .map_err(PublicationMutationError::Operation)?;
     Ok(())
 }
 
 async fn persist_published(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     publication_id: Uuid,
     publication: &CanonicalPublication<canonical::Published>,
     command: &FinishPublication,
@@ -3091,7 +3012,7 @@ async fn persist_published(
     .bind(publication_id.as_bytes().as_slice())
     .bind(expected_version)
     .bind(command.candidate_site_digest.as_bytes().as_slice())
-    .execute(&mut **transaction)
+    .execute(&mut *transaction)
     .await
     .map_err(PublicationMutationError::Operation)?;
     if updated.rows_affected() != 1 {
@@ -3177,7 +3098,7 @@ fn validate_publication_routes(
 }
 
 async fn claim_publication_routes(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     slug: &PostSlug,
     aliases: &[PostAlias],
     publication: &CanonicalPublicationView,
@@ -3190,7 +3111,7 @@ async fn claim_publication_routes(
 }
 
 async fn reserve_publication_routes(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     slug: &PostSlug,
     aliases: &[PostAlias],
     publication: &CanonicalPublicationView,
@@ -3203,7 +3124,7 @@ async fn reserve_publication_routes(
 }
 
 async fn reserve_publication_route(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     route: PublicationRouteRef<'_>,
     publication: &CanonicalPublicationView,
     claimed_at_ns: i64,
@@ -3220,7 +3141,7 @@ async fn reserve_publication_route(
     .bind(publication.pinned_post_digest.as_bytes().as_slice())
     .bind(route.kind().as_str())
     .bind(claimed_at_ns)
-    .execute(&mut **transaction)
+    .execute(&mut *transaction)
     .await
     .map_err(PublicationMutationError::Operation)?;
     if inserted.rows_affected() == 1 {
@@ -3229,7 +3150,7 @@ async fn reserve_publication_route(
     let owner: Option<Vec<u8>> =
         sqlx::query_scalar("SELECT stable_post_id FROM publication_routes WHERE route = ?")
             .bind(route.as_str())
-            .fetch_optional(&mut **transaction)
+            .fetch_optional(&mut *transaction)
             .await
             .map_err(PublicationMutationError::Operation)?;
     if owner.is_some_and(|owner| owner.as_slice() == stable_post_id.as_bytes()) {
@@ -3242,7 +3163,7 @@ async fn reserve_publication_route(
 }
 
 async fn claim_publication_route(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     route: PublicationRouteRef<'_>,
     publication: &CanonicalPublicationView,
     claimed_at_ns: i64,
@@ -3256,7 +3177,7 @@ async fn claim_publication_route(
     .bind(route.kind().as_str())
     .bind(route.as_str())
     .bind(stable_post_id.as_bytes().as_slice())
-    .execute(&mut **transaction)
+    .execute(&mut *transaction)
     .await
     .map_err(PublicationMutationError::Operation)?;
     if updated.rows_affected() == 1 {
@@ -3273,7 +3194,7 @@ async fn claim_publication_route(
     .bind(publication.pinned_post_digest.as_bytes().as_slice())
     .bind(route.kind().as_str())
     .bind(claimed_at_ns)
-    .execute(&mut **transaction)
+    .execute(&mut *transaction)
     .await
     .map_err(PublicationMutationError::Operation)?;
     if inserted.rows_affected() == 0 {
@@ -3285,7 +3206,7 @@ async fn claim_publication_route(
 }
 
 async fn require_claimed_route(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     route: PublicationRouteRef<'_>,
     publication: &CanonicalPublicationView,
 ) -> Result<(), PublicationMutationError> {
@@ -3293,7 +3214,7 @@ async fn require_claimed_route(
         "SELECT stable_post_id, revision_digest, kind FROM publication_routes WHERE route = ?",
     )
     .bind(route.as_str())
-    .fetch_optional(&mut **transaction)
+    .fetch_optional(&mut *transaction)
     .await
     .map_err(PublicationMutationError::Operation)?;
     let stable_post_id = publication.stable_post_id.as_uuid();
@@ -3311,7 +3232,7 @@ async fn require_claimed_route(
 }
 
 async fn load_retained_site_head(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     digest: &SiteSnapshotDigest,
 ) -> Result<SiteHead, PublicationMutationError> {
     let row: Option<(i64, i64, Option<Vec<u8>>)> = sqlx::query_as(
@@ -3319,7 +3240,7 @@ async fn load_retained_site_head(
          WHERE site_revision_digest = ?",
     )
     .bind(digest.as_bytes().as_slice())
-    .fetch_optional(&mut **transaction)
+    .fetch_optional(&mut *transaction)
     .await
     .map_err(PublicationMutationError::Operation)?;
     let Some((version, activated_at_ns, source_commit)) = row else {
@@ -3423,6 +3344,8 @@ impl PublicationMutationError {
 mod tests {
     use sqlx::{SqlitePool, sqlite::SqlitePoolOptions};
 
+    use crate::database::PublicationStore;
+
     use super::*;
 
     const PUBLICATION_ID: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
@@ -3509,8 +3432,7 @@ mod tests {
         ] {
             pool.execute(statement).await.unwrap();
         }
-        let (mutations, _receiver) = mpsc::channel(1);
-        (PublicationStore::new(pool.clone(), mutations), pool)
+        (PublicationStore::read_only(pool.clone()), pool)
     }
 
     #[tokio::test]

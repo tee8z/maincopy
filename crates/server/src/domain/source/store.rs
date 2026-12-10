@@ -9,15 +9,13 @@ use maincopy_shared::{
     },
 };
 use markdown_compiler::ContentTreeDigest;
-use sqlx::{FromRow, Sqlite, Transaction};
+use sqlx::{FromRow, SqliteConnection, SqlitePool};
 use thiserror::Error;
 use time::{Duration, OffsetDateTime, UtcOffset};
-use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::{
-    database::fingerprint::CommandFingerprintBuilder,
-    database::store::{DatabaseCommandError, DatabaseMutationError, Mutation, MutationSender},
+    database::{DatabaseCommandError, fingerprint::CommandFingerprintBuilder},
     domain::{
         auth::store::{
             AdminMutationKey, AuditPrincipalReference, AuthApplyError, AuthCommandError,
@@ -42,23 +40,14 @@ const MAX_RETAINED_SOURCE_SYNC_ALIASES: u32 = 4_096;
 const PUT_CONFIGURATION_ACTION: &str = "source.configuration.put";
 const MANUAL_SYNC_ACTION: &str = "source.sync.request";
 
-/// Managed-source queries and mutations backed by the private database.
-#[derive(Clone)]
-pub(crate) struct SourceStore {
-    readers: sqlx::SqlitePool,
-    mutations: MutationSender,
-}
+/// Pure SQL queries for managed-source configuration and synchronizations.
+#[derive(Clone, Default)]
+pub(crate) struct SourceSql;
 
-impl SourceStore {
-    pub(crate) const fn new(readers: sqlx::SqlitePool, mutations: mpsc::Sender<Mutation>) -> Self {
-        Self {
-            readers,
-            mutations: MutationSender::new(mutations),
-        }
-    }
-
+impl SourceSql {
     pub(crate) async fn configuration(
         &self,
+        readers: &SqlitePool,
     ) -> Result<Option<StoredSourceConfiguration>, SourceLoadError> {
         let row = sqlx::query_as::<_, SourceConfigurationRow>(
             "SELECT ssh_user, ssh_host, ssh_port, repository_path, branch, \
@@ -66,43 +55,53 @@ impl SourceStore {
                     updated_at_ns, next_poll_at_ns \
              FROM source_configuration WHERE singleton = 1",
         )
-        .fetch_optional(&self.readers)
+        .fetch_optional(readers)
         .await?;
         row.map(decode_configuration).transpose()
     }
 
-    pub(crate) async fn installation(&self) -> Result<Option<InstalledSource>, SourceLoadError> {
+    pub(crate) async fn installation(
+        &self,
+        readers: &SqlitePool,
+    ) -> Result<Option<InstalledSource>, SourceLoadError> {
         let row = sqlx::query_as::<_, SourceInstallationRow>(
             "SELECT configuration_version, source_commit, content_digest, source_sync_id, \
                     installed_at_ns \
              FROM source_installation WHERE singleton = 1",
         )
-        .fetch_optional(&self.readers)
+        .fetch_optional(readers)
         .await?;
         row.map(decode_installation).transpose()
     }
 
     pub(crate) async fn sync(
         &self,
+        readers: &SqlitePool,
         source_sync_id: SourceSyncId,
     ) -> Result<Option<StoredSourceSync>, SourceLoadError> {
         let row = sqlx::query_as::<_, SourceSyncRow>(SOURCE_SYNC_COLUMNS_BY_ID)
             .bind(source_sync_id.as_uuid().as_bytes().as_slice())
-            .fetch_optional(&self.readers)
+            .fetch_optional(readers)
             .await?;
         row.map(decode_sync).transpose()
     }
 
-    pub(crate) async fn active_sync(&self) -> Result<Option<StoredSourceSync>, SourceLoadError> {
+    pub(crate) async fn active_sync(
+        &self,
+        readers: &SqlitePool,
+    ) -> Result<Option<StoredSourceSync>, SourceLoadError> {
         let row = sqlx::query_as::<_, SourceSyncRow>(SOURCE_SYNC_COLUMNS_ACTIVE)
-            .fetch_optional(&self.readers)
+            .fetch_optional(readers)
             .await?;
         row.map(decode_sync).transpose()
     }
 
     /// Reads the operator-facing source projection from one SQLite snapshot.
-    pub(crate) async fn status(&self) -> Result<StoredSourceStatus, SourceLoadError> {
-        let mut transaction = self.readers.begin().await?;
+    pub(crate) async fn status(
+        &self,
+        readers: &SqlitePool,
+    ) -> Result<StoredSourceStatus, SourceLoadError> {
+        let mut transaction = readers.begin().await?;
         let configuration = sqlx::query_as::<_, SourceConfigurationRow>(
             "SELECT ssh_user, ssh_host, ssh_port, repository_path, branch, \
                     content_subdirectory, credential_name, poll_interval_seconds, version, \
@@ -142,6 +141,7 @@ impl SourceStore {
 
     pub(crate) async fn list_syncs(
         &self,
+        readers: &SqlitePool,
         after: Option<SourceSyncId>,
         limit: usize,
     ) -> Result<SourceSyncPage, SourceLoadError> {
@@ -153,7 +153,7 @@ impl SourceStore {
                 "SELECT requested_at_ns FROM source_sync_operations WHERE source_sync_id = ?",
             )
             .bind(after.as_uuid().as_bytes().as_slice())
-            .fetch_optional(&self.readers)
+            .fetch_optional(readers)
             .await?;
             let cursor = cursor.ok_or(SourceLoadError::CursorNotFound)?;
             sqlx::query_as::<_, SourceSyncRow>(SOURCE_SYNC_COLUMNS_PAGE_AFTER)
@@ -161,12 +161,12 @@ impl SourceStore {
                 .bind(cursor)
                 .bind(after.as_uuid().as_bytes().as_slice())
                 .bind(i64::try_from(limit + 1).expect("bounded page size fits SQLite"))
-                .fetch_all(&self.readers)
+                .fetch_all(readers)
                 .await?
         } else {
             sqlx::query_as::<_, SourceSyncRow>(SOURCE_SYNC_COLUMNS_PAGE_FIRST)
                 .bind(i64::try_from(limit + 1).expect("bounded page size fits SQLite"))
-                .fetch_all(&self.readers)
+                .fetch_all(readers)
                 .await?
         };
         let mut syncs = rows
@@ -180,6 +180,7 @@ impl SourceStore {
 
     pub(crate) async fn configuration_revision(
         &self,
+        readers: &SqlitePool,
         version: SourceConfigurationVersion,
     ) -> Result<Option<StoredSourceConfiguration>, SourceLoadError> {
         let row = sqlx::query_as::<_, SourceConfigurationRow>(
@@ -187,117 +188,56 @@ impl SourceStore {
                     credential_name, poll_interval_seconds, version, updated_at_ns, NULL AS next_poll_at_ns \
              FROM source_configuration_revisions WHERE version = ?",
         ).bind(i64::try_from(version.get()).map_err(|_| SourceLoadError::Corrupt { field: "configuration version" })?)
-            .fetch_optional(&self.readers).await?;
+            .fetch_optional(readers).await?;
         row.map(decode_configuration).transpose()
     }
 
     pub(crate) async fn begin_reconfiguration(
         &self,
+        conn: &mut SqliteConnection,
         command: BeginSourceReconfiguration,
-    ) -> Result<BeginSourceSyncResult, DatabaseMutationError> {
-        self.mutations
-            .send(
-                |respond_to| Mutation::BeginSourceReconfiguration {
-                    command,
-                    respond_to,
-                },
-                DatabaseCommandError::OutcomeUnknown,
-            )
-            .await
+    ) -> Result<BeginSourceSyncResult, SourceApplyError> {
+        begin_reconfiguration(conn, command).await
     }
 
     pub(crate) async fn put_configuration(
         &self,
+        conn: &mut SqliteConnection,
         command: PutSourceConfiguration,
-    ) -> Result<StoredSourceConfiguration, DatabaseMutationError> {
-        self.mutations
-            .send(
-                |respond_to| Mutation::PutSourceConfiguration {
-                    command,
-                    respond_to,
-                },
-                DatabaseCommandError::OutcomeUnknown,
-            )
-            .await
+    ) -> Result<StoredSourceConfiguration, SourceApplyError> {
+        put_configuration(conn, command).await
     }
 
     pub(crate) async fn begin_sync(
         &self,
+        conn: &mut SqliteConnection,
         command: BeginSourceSync,
-    ) -> Result<BeginSourceSyncResult, DatabaseMutationError> {
-        self.mutations
-            .send(
-                |respond_to| Mutation::BeginSourceSync {
-                    command,
-                    respond_to,
-                },
-                DatabaseCommandError::OutcomeUnknown,
-            )
-            .await
+    ) -> Result<BeginSourceSyncResult, SourceApplyError> {
+        begin_sync(conn, command).await
     }
 
     pub(crate) async fn advance_sync(
         &self,
+        conn: &mut SqliteConnection,
         command: AdvanceSourceSync,
-    ) -> Result<StoredSourceSync, DatabaseMutationError> {
-        self.mutations
-            .send(
-                |respond_to| Mutation::AdvanceSourceSync {
-                    command,
-                    respond_to,
-                },
-                DatabaseCommandError::OutcomeUnknown,
-            )
-            .await
+    ) -> Result<StoredSourceSync, SourceApplyError> {
+        advance_sync(conn, command).await
     }
 
-    /// Atomically indexes the exact preview catalog, installs its source head,
-    /// and terminalizes the owning source synchronization as applied.
     pub(crate) async fn apply_catalog(
         &self,
+        conn: &mut SqliteConnection,
         command: ApplyManagedSourceCatalog,
-    ) -> Result<StoredSourceSync, DatabaseMutationError> {
-        self.mutations
-            .send(
-                |respond_to| Mutation::ApplyManagedSourceCatalog {
-                    command,
-                    respond_to,
-                },
-                DatabaseCommandError::OutcomeUnknown,
-            )
-            .await
+    ) -> Result<StoredSourceSync, SourceApplyError> {
+        apply_catalog(conn, command).await
     }
 
     pub(crate) async fn finish_sync(
         &self,
+        conn: &mut SqliteConnection,
         command: FinishSourceSync,
-    ) -> Result<StoredSourceSync, DatabaseMutationError> {
-        self.mutations
-            .send(
-                |respond_to| Mutation::FinishSourceSync {
-                    command,
-                    respond_to,
-                },
-                DatabaseCommandError::OutcomeUnknown,
-            )
-            .await
-    }
-
-    pub(crate) async fn fail_interrupted_sync(
-        &self,
-        source_sync_id: SourceSyncId,
-        expected_version: u64,
-        completed_at: OffsetDateTime,
-    ) -> Result<StoredSourceSync, DatabaseMutationError> {
-        self.finish_sync(FinishSourceSync {
-            source_sync_id,
-            expected_version,
-            completion: SourceSyncCompletion::Failed {
-                code: SourceSyncFailureCode::Interrupted,
-            },
-            completed_at,
-        })
-        .await
+    ) -> Result<StoredSourceSync, SourceApplyError> {
+        finish_sync(conn, command).await
     }
 }
 
@@ -772,7 +712,7 @@ fn source_timestamp(value: i64, field: &'static str) -> Result<OffsetDateTime, S
 }
 
 pub(crate) async fn put_configuration(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     command: PutSourceConfiguration,
 ) -> Result<StoredSourceConfiguration, SourceApplyError> {
     let fingerprint = configuration_fingerprint(&command.request);
@@ -833,7 +773,7 @@ pub(crate) async fn put_configuration(
     .bind(fingerprint.as_slice())
     .bind(version_i64)
     .bind(updated_at_ns)
-    .execute(&mut **transaction)
+    .execute(&mut *transaction)
     .await?;
 
     Ok(StoredSourceConfiguration {
@@ -853,7 +793,7 @@ pub(crate) async fn put_configuration(
 const RECONFIGURE_ACTION: &str = "source.configuration.propose";
 
 async fn insert_configuration_revision(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     request: &ManagedSourceConfigurationInput,
     version: SourceConfigurationVersion,
     updated_at_ns: i64,
@@ -876,17 +816,17 @@ async fn insert_configuration_revision(
         request.poll_interval_seconds.seconds(),
     )?)
     .bind(updated_at_ns)
-    .execute(&mut **transaction)
+    .execute(&mut *transaction)
     .await?;
     Ok(())
 }
 
 async fn next_configuration_version(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
 ) -> Result<SourceConfigurationVersion, SourceApplyError> {
     let maximum: i64 =
         sqlx::query_scalar("SELECT COALESCE(MAX(version), 0) FROM source_configuration_revisions")
-            .fetch_one(&mut **transaction)
+            .fetch_one(&mut *transaction)
             .await?;
     let next = maximum
         .checked_add(1)
@@ -897,7 +837,7 @@ async fn next_configuration_version(
 }
 
 async fn install_configuration_revision(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     version: SourceConfigurationVersion,
 ) -> Result<(), SourceApplyError> {
     let changed = sqlx::query(
@@ -910,12 +850,12 @@ async fn install_configuration_revision(
             content_subdirectory = excluded.content_subdirectory, credential_name = excluded.credential_name, \
             poll_interval_seconds = excluded.poll_interval_seconds, version = excluded.version, \
             updated_at_ns = excluded.updated_at_ns, next_poll_at_ns = NULL"
-    ).bind(version_i64(version.get())?).execute(&mut **transaction).await?;
+    ).bind(version_i64(version.get())?).execute(&mut *transaction).await?;
     require_one_row(changed.rows_affected())
 }
 
 pub(crate) async fn begin_reconfiguration(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     command: BeginSourceReconfiguration,
 ) -> Result<BeginSourceSyncResult, SourceApplyError> {
     let fingerprint = configuration_fingerprint(&command.request);
@@ -968,7 +908,7 @@ pub(crate) async fn begin_reconfiguration(
     .await?;
     sqlx::query("INSERT INTO source_reconfigurations (source_sync_id, expected_configuration_version) VALUES (?, ?)")
         .bind(sync.source_sync_id.as_uuid().as_bytes().as_slice()).bind(version_i64(expected.get())?)
-        .execute(&mut **transaction).await?;
+        .execute(&mut *transaction).await?;
     record_sync_alias(
         transaction,
         &command.audit,
@@ -985,12 +925,12 @@ pub(crate) async fn begin_reconfiguration(
 }
 
 async fn activate_sync_configuration(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     sync: &StoredSourceSync,
 ) -> Result<(), SourceApplyError> {
     let expected: Option<i64> = sqlx::query_scalar(
         "SELECT expected_configuration_version FROM source_reconfigurations WHERE source_sync_id = ?"
-    ).bind(sync.source_sync_id.as_uuid().as_bytes().as_slice()).fetch_optional(&mut **transaction).await?;
+    ).bind(sync.source_sync_id.as_uuid().as_bytes().as_slice()).fetch_optional(&mut *transaction).await?;
     match expected {
         Some(expected) => {
             let expected = configuration_version(expected)
@@ -1005,7 +945,7 @@ async fn activate_sync_configuration(
 }
 
 pub(crate) async fn begin_sync(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     command: BeginSourceSync,
 ) -> Result<BeginSourceSyncResult, SourceApplyError> {
     let (manual_fingerprint, request_origin) =
@@ -1065,7 +1005,7 @@ pub(crate) async fn begin_sync(
 }
 
 async fn insert_sync(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     source_sync_id: SourceSyncId,
     configuration_version: SourceConfigurationVersion,
     request_origin: SourceSyncRequestOrigin,
@@ -1077,7 +1017,7 @@ async fn insert_sync(
         "SELECT EXISTS(SELECT 1 FROM source_sync_operations WHERE source_sync_id = ?)",
     )
     .bind(source_sync_id.as_uuid().as_bytes().as_slice())
-    .fetch_one(&mut **transaction)
+    .fetch_one(&mut *transaction)
     .await?;
     if exists {
         return Err(DatabaseCommandError::Rejected.into());
@@ -1094,7 +1034,7 @@ async fn insert_sync(
     .bind(request_origin.as_str())
     .bind(requested_at_ns)
     .bind(requested_at_ns)
-    .execute(&mut **transaction)
+    .execute(&mut *transaction)
     .await?;
     Ok(StoredSourceSync {
         source_sync_id,
@@ -1113,7 +1053,7 @@ async fn insert_sync(
 }
 
 async fn record_sync_alias(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     audit: &MutationAuditContext,
     fingerprint: [u8; 32],
     sync: &StoredSourceSync,
@@ -1132,7 +1072,7 @@ async fn record_sync_alias(
     .bind(fingerprint.as_slice())
     .bind(sync.source_sync_id.as_uuid().as_bytes().as_slice())
     .bind(command_timestamp(requested_at)?)
-    .execute(&mut **transaction)
+    .execute(&mut *transaction)
     .await?;
     prune_source_sync_aliases(transaction, MAX_RETAINED_SOURCE_SYNC_ALIASES).await?;
     Ok(())
@@ -1149,7 +1089,7 @@ enum PreparedSyncRequest<'a> {
 }
 
 async fn prepare_sync_request<'a>(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     command: &'a BeginSourceSync,
 ) -> Result<PreparedSyncRequest<'a>, SourceApplyError> {
     let audit = match &command.request {
@@ -1177,7 +1117,7 @@ async fn prepare_sync_request<'a>(
 }
 
 pub(crate) async fn advance_sync(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     command: AdvanceSourceSync,
 ) -> Result<StoredSourceSync, SourceApplyError> {
     let current = required_sync(transaction, command.source_sync_id).await?;
@@ -1224,7 +1164,7 @@ pub(crate) async fn advance_sync(
     .bind(command_timestamp(command.updated_at)?)
     .bind(command.source_sync_id.as_uuid().as_bytes().as_slice())
     .bind(version_i64(current.version)?)
-    .execute(&mut **transaction)
+    .execute(&mut *transaction)
     .await?;
     require_one_row(result.rows_affected())?;
     Ok(StoredSourceSync {
@@ -1238,7 +1178,7 @@ pub(crate) async fn advance_sync(
 }
 
 pub(crate) async fn apply_catalog(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     command: ApplyManagedSourceCatalog,
 ) -> Result<StoredSourceSync, SourceApplyError> {
     let current = required_sync(transaction, command.source_sync_id).await?;
@@ -1279,7 +1219,7 @@ pub(crate) async fn apply_catalog(
     .bind(command.content_digest.as_bytes().as_slice())
     .bind(command.source_sync_id.as_uuid().as_bytes().as_slice())
     .bind(completed_at_ns)
-    .execute(&mut **transaction)
+    .execute(&mut *transaction)
     .await?;
     let next_version = checked_next_version(current.version)?;
     terminalize_sync(
@@ -1309,7 +1249,7 @@ pub(crate) async fn apply_catalog(
 }
 
 pub(crate) async fn finish_sync(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     command: FinishSourceSync,
 ) -> Result<StoredSourceSync, SourceApplyError> {
     let current = required_sync(transaction, command.source_sync_id).await?;
@@ -1343,7 +1283,7 @@ pub(crate) async fn finish_sync(
             .bind(version_i64(current.configuration_version.get())?)
             .bind(command.source_sync_id.as_uuid().as_bytes().as_slice())
             .bind(completed_at_ns)
-            .execute(&mut **transaction)
+            .execute(&mut *transaction)
             .await?;
             (
                 SourceSyncOutcome::NoChange,
@@ -1392,7 +1332,7 @@ pub(crate) async fn finish_sync(
 }
 
 async fn load_configuration(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
 ) -> Result<Option<StoredSourceConfiguration>, SourceApplyError> {
     sqlx::query_as::<_, SourceConfigurationRow>(
         "SELECT ssh_user, ssh_host, ssh_port, repository_path, branch, \
@@ -1400,7 +1340,7 @@ async fn load_configuration(
                 updated_at_ns, next_poll_at_ns \
          FROM source_configuration WHERE singleton = 1",
     )
-    .fetch_optional(&mut **transaction)
+    .fetch_optional(&mut *transaction)
     .await?
     .map(decode_configuration)
     .transpose()
@@ -1408,7 +1348,7 @@ async fn load_configuration(
 }
 
 async fn load_configuration_revision(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     version: i64,
 ) -> Result<Option<StoredSourceConfiguration>, SourceApplyError> {
     sqlx::query_as::<_, SourceConfigurationRow>(
@@ -1418,7 +1358,7 @@ async fn load_configuration_revision(
          FROM source_configuration_revisions WHERE version = ?",
     )
     .bind(version)
-    .fetch_optional(&mut **transaction)
+    .fetch_optional(&mut *transaction)
     .await?
     .map(decode_configuration)
     .transpose()
@@ -1426,13 +1366,13 @@ async fn load_configuration_revision(
 }
 
 async fn load_installation(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
 ) -> Result<Option<InstalledSource>, SourceApplyError> {
     sqlx::query_as::<_, SourceInstallationRow>(
         "SELECT configuration_version, source_commit, content_digest, source_sync_id, \
                 installed_at_ns FROM source_installation WHERE singleton = 1",
     )
-    .fetch_optional(&mut **transaction)
+    .fetch_optional(&mut *transaction)
     .await?
     .map(decode_installation)
     .transpose()
@@ -1440,10 +1380,10 @@ async fn load_installation(
 }
 
 async fn load_active_sync(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
 ) -> Result<Option<StoredSourceSync>, SourceApplyError> {
     sqlx::query_as::<_, SourceSyncRow>(SOURCE_SYNC_COLUMNS_ACTIVE)
-        .fetch_optional(&mut **transaction)
+        .fetch_optional(&mut *transaction)
         .await?
         .map(decode_sync)
         .transpose()
@@ -1451,24 +1391,24 @@ async fn load_active_sync(
 }
 
 async fn required_sync(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     source_sync_id: SourceSyncId,
 ) -> Result<StoredSourceSync, SourceApplyError> {
     let row = sqlx::query_as::<_, SourceSyncRow>(SOURCE_SYNC_COLUMNS_BY_ID)
         .bind(source_sync_id.as_uuid().as_bytes().as_slice())
-        .fetch_optional(&mut **transaction)
+        .fetch_optional(&mut *transaction)
         .await?
         .ok_or(DatabaseCommandError::Rejected)?;
     decode_sync(row).map_err(|_| SourceApplyError::CorruptStoredState)
 }
 
 async fn require_current_configuration_version(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     expected: SourceConfigurationVersion,
 ) -> Result<(), SourceApplyError> {
     let actual: Option<i64> =
         sqlx::query_scalar("SELECT version FROM source_configuration WHERE singleton = 1")
-            .fetch_optional(&mut **transaction)
+            .fetch_optional(&mut *transaction)
             .await?;
     if actual == Some(version_i64(expected.get())?) {
         Ok(())
@@ -1521,7 +1461,7 @@ struct TerminalSyncUpdate<'value> {
 }
 
 async fn terminalize_sync(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     current: &StoredSourceSync,
     update: TerminalSyncUpdate<'_>,
 ) -> Result<(), SourceApplyError> {
@@ -1543,14 +1483,14 @@ async fn terminalize_sync(
     .bind(update.completed_at_ns)
     .bind(current.source_sync_id.as_uuid().as_bytes().as_slice())
     .bind(version_i64(current.version)?)
-    .execute(&mut **transaction)
+    .execute(&mut *transaction)
     .await?;
     require_one_row(result.rows_affected())?;
     prune_source_sync_history(transaction, MAX_RETAINED_TERMINAL_SOURCE_SYNCS).await
 }
 
 async fn prune_source_sync_history(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     retained_terminal_count: u32,
 ) -> Result<(), SourceApplyError> {
     let retained_terminal_count = i64::from(retained_terminal_count);
@@ -1573,13 +1513,13 @@ async fn prune_source_sync_history(
          )",
     )
     .bind(retained_terminal_count)
-    .execute(&mut **transaction)
+    .execute(&mut *transaction)
     .await?;
     Ok(())
 }
 
 async fn prune_source_sync_aliases(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     retained_alias_count: u32,
 ) -> Result<(), SourceApplyError> {
     sqlx::query(
@@ -1591,13 +1531,13 @@ async fn prune_source_sync_aliases(
          )",
     )
     .bind(i64::from(retained_alias_count))
-    .execute(&mut **transaction)
+    .execute(&mut *transaction)
     .await?;
     Ok(())
 }
 
 async fn schedule_next_poll(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     configuration_version: SourceConfigurationVersion,
     completed_at: OffsetDateTime,
 ) -> Result<(), SourceApplyError> {
@@ -1606,7 +1546,7 @@ async fn schedule_next_poll(
          WHERE singleton = 1 AND version = ?",
     )
     .bind(version_i64(configuration_version.get())?)
-    .fetch_optional(&mut **transaction)
+    .fetch_optional(&mut *transaction)
     .await?;
     let Some(interval) = interval else {
         return Ok(());
@@ -1626,13 +1566,13 @@ async fn schedule_next_poll(
     )
     .bind(command_timestamp(next_poll_at)?)
     .bind(version_i64(configuration_version.get())?)
-    .execute(&mut **transaction)
+    .execute(&mut *transaction)
     .await?;
     Ok(())
 }
 
 async fn replay_configuration_mutation(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     audit: &MutationAuditContext,
     fingerprint: [u8; 32],
 ) -> Result<Option<StoredSourceConfiguration>, SourceApplyError> {
@@ -1645,7 +1585,7 @@ async fn replay_configuration_mutation(
          WHERE receipt.idempotency_key = ?",
     )
     .bind(audit.idempotency_key.0.as_bytes().as_slice())
-    .fetch_optional(&mut **transaction)
+    .fetch_optional(&mut *transaction)
     .await?;
     let Some(row) = row else {
         reject_claimed_idempotency_key(transaction, audit.idempotency_key).await?;
@@ -1668,7 +1608,7 @@ async fn replay_configuration_mutation(
 }
 
 async fn replay_manual_sync(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     audit: &MutationAuditContext,
     fingerprint: [u8; 32],
     action: &'static str,
@@ -1682,7 +1622,7 @@ async fn replay_manual_sync(
          WHERE alias.idempotency_key = ?",
     )
     .bind(audit.idempotency_key.0.as_bytes().as_slice())
-    .fetch_optional(&mut **transaction)
+    .fetch_optional(&mut *transaction)
     .await?;
     let Some(row) = row else {
         reject_claimed_idempotency_key(transaction, audit.idempotency_key).await?;
@@ -1714,14 +1654,14 @@ async fn replay_manual_sync(
 }
 
 async fn reject_claimed_idempotency_key(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     idempotency_key: AdminMutationKey,
 ) -> Result<(), SourceApplyError> {
     let claimed: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM admin_audit_events WHERE idempotency_key = ?)",
     )
     .bind(idempotency_key.0.as_bytes().as_slice())
-    .fetch_one(&mut **transaction)
+    .fetch_one(&mut *transaction)
     .await?;
     if claimed {
         Err(DatabaseCommandError::IdempotencyConflict.into())
@@ -1837,7 +1777,7 @@ mod tests {
             DatabaseBusyTimeout, DatabaseConfigurationView, DatabaseReadPoolSize,
             DatabaseWriterQueueCapacity,
         },
-        database::{self, store::DatabaseStore},
+        database::{self, DatabaseMutationError, DatabaseStore, SourceStore},
         domain::auth::{
             CsrfTokenDigest, LoginChallengeDigest, Nip98EventId, NostrPublicKey,
             SessionTokenDigest,
@@ -1864,10 +1804,7 @@ mod tests {
         async fn start() -> Self {
             let root = tempfile::tempdir().unwrap();
             let path = root.path().join("state/maincopy.db");
-            let database = database::bootstrap(database_configuration(&path))
-                .await
-                .unwrap();
-            let (store, writer) = database.into_store(32);
+            let (store, writer) = database::open(database_configuration(&path)).await.unwrap();
             let shutdown = CancellationToken::new();
             let task_shutdown = shutdown.clone();
             let writer = tokio::spawn(async move {
@@ -2131,10 +2068,7 @@ mod tests {
         );
         let owner = harness.owner;
         let (root, path) = harness.stop().await;
-        let database = database::bootstrap(database_configuration(&path))
-            .await
-            .unwrap();
-        let (store, writer) = database.into_store(32);
+        let (store, writer) = database::open(database_configuration(&path)).await.unwrap();
         let shutdown = CancellationToken::new();
         let task = tokio::spawn(writer.run(shutdown.clone()));
         let replay = store
@@ -2239,10 +2173,7 @@ mod tests {
         .await;
         let owner = harness.owner;
         let (root, path) = harness.stop().await;
-        let database = database::bootstrap(database_configuration(&path))
-            .await
-            .unwrap();
-        let (store, writer) = database.into_store(32);
+        let (store, writer) = database::open(database_configuration(&path)).await.unwrap();
         let shutdown = CancellationToken::new();
         let task = tokio::spawn(writer.run(shutdown.clone()));
         let interrupted = store.source.active_sync().await.unwrap().unwrap();
@@ -3184,10 +3115,7 @@ mod tests {
         transaction.commit().await.unwrap();
         connection.close().await.unwrap();
 
-        let database = database::bootstrap(database_configuration(&path))
-            .await
-            .unwrap();
-        let (store, writer) = database.into_store(32);
+        let (store, writer) = database::open(database_configuration(&path)).await.unwrap();
         let shutdown = CancellationToken::new();
         let task_shutdown = shutdown.clone();
         let writer = tokio::spawn(async move {
@@ -3328,10 +3256,7 @@ mod tests {
         transaction.commit().await.unwrap();
         connection.close().await.unwrap();
 
-        let database = database::bootstrap(database_configuration(&path))
-            .await
-            .unwrap();
-        let (store, writer) = database.into_store(32);
+        let (store, writer) = database::open(database_configuration(&path)).await.unwrap();
         let shutdown = CancellationToken::new();
         let task_shutdown = shutdown.clone();
         let writer = tokio::spawn(async move {

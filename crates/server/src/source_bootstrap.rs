@@ -16,10 +16,7 @@ use uuid::Uuid;
 
 use crate::{
     config::{HostConfigurationLoader, SourceConfigurationView},
-    database::{
-        self, DatabaseStore,
-        store::{DatabaseCommandError, DatabaseMutationError},
-    },
+    database::{self, DatabaseCommandError, DatabaseMutationError, DatabaseStore},
     domain::{
         auth::store::{AdminMutationKey, AuditPrincipalReference, MutationAuditContext},
         source::{
@@ -55,8 +52,8 @@ pub(crate) async fn configure_source(
         return Err(ProcessError::SourceCredentialUnknown);
     }
     let _process_lock = acquire_process_lock(host_view.runtime_root)?;
-    let database = match database::bootstrap(host_view.database).await {
-        Ok(database) => database,
+    let (store, writer) = match database::open(host_view.database).await {
+        Ok(opened) => opened,
         Err(database::DatabaseStartupError::AlreadyOwned) => {
             return Err(ProcessError::AlreadyRunning);
         }
@@ -68,7 +65,6 @@ pub(crate) async fn configure_source(
             ));
         }
     };
-    let (store, writer) = database.into_store(host_view.database.writer_queue_capacity.get());
     let shutdown = CancellationToken::new();
     let writer_task = tokio::spawn(writer.run(shutdown.clone()));
 

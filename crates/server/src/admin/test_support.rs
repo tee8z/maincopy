@@ -41,7 +41,7 @@ use crate::{
         DatabaseWriterQueueCapacity,
     },
     content_fixtures::{content_tree, publication},
-    database::{self, store::DatabaseStore},
+    database::{self, DatabaseStore},
     domain::{
         auth::{
             Argon2idPolicy, CanonicalUsername, NIP98_EVENT_KIND, NostrPublicKey,
@@ -194,10 +194,9 @@ impl ProtectedAdminHarness {
     async fn start_with_owner_credential(owner_credential: OwnerCredential) -> Self {
         let root = tempfile::tempdir().expect("admin test root must be created");
         let path = root.path().join("state/maincopy.db");
-        let database = database::bootstrap(database_configuration(&path))
+        let (store, writer) = database::open(database_configuration(&path))
             .await
             .expect("admin test database must start");
-        let (store, writer) = database.into_store(64);
         let shutdown = CancellationToken::new();
         let writer_shutdown = shutdown.clone();
         let writer = tokio::spawn(async move {

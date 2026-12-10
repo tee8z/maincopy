@@ -23,13 +23,16 @@ use super::{
     ErrorSpec, MAX_PUBLICATION_REQUEST_BYTES, activation_error, idempotency_key, problem,
     wire_preview_digest,
 };
-use crate::admin::{AdminRuntimeState, problem::AdminProblemEnvelope, request_id::RequestId};
-use crate::domain::publication::{
-    ActivationBlockReason, CanonicalState,
-    activation::{PublicationCoordinatorHandle, ReleaseTransitionError, RetryRelease},
-    store::{
-        ChangeRelease, ReleaseChange, ReleaseChangeReceipt, ReleaseCommandError, ReleaseLoadError,
-        ReleaseMutationError, ReleaseView,
+use crate::{
+    admin::{AdminRuntimeState, problem::AdminProblemEnvelope, request_id::RequestId},
+    database::ReleaseMutationError,
+    domain::publication::{
+        ActivationBlockReason, CanonicalState,
+        activation::{PublicationCoordinatorHandle, ReleaseTransitionError, RetryRelease},
+        store::{
+            ChangeRelease, ReleaseChange, ReleaseChangeReceipt, ReleaseCommandError,
+            ReleaseLoadError, ReleaseView,
+        },
     },
 };
 

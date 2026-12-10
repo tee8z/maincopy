@@ -4,10 +4,9 @@ use maincopy_shared::auth::{
     AdminAuditEventId, AdminScope, AdminSessionId, AgentCredentialId, HumanLoginProvider,
     InstanceId, LoginChallengeId, UserId, UserRole, UserStatus, effective_scopes,
 };
-use sqlx::{FromRow, Sqlite, SqlitePool, Transaction};
+use sqlx::{FromRow, SqliteConnection, SqlitePool};
 use thiserror::Error;
 use time::{Duration, OffsetDateTime, UtcOffset};
-use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use super::{
@@ -15,7 +14,6 @@ use super::{
     Nip98EventId, NostrPublicKey, SessionTokenDigest, StoredPasswordHash,
 };
 use crate::database::fingerprint::CommandFingerprintBuilder;
-use crate::database::store::{DatabaseAdmissionError, Mutation, MutationSender};
 
 const MAX_AGENT_LABEL_BYTES: usize = 96;
 const MAX_AUDIT_ACTION_BYTES: usize = 96;
@@ -27,23 +25,16 @@ const MAX_LIVE_AGENT_CREDENTIALS_PER_USER: i64 = 128;
 const MAX_AUTH_CLEANUP_ROWS: i64 = 128;
 const MAX_AUTH_PAGE_ROWS: u16 = 100;
 
-/// Authentication persistence accessed through query-only readers and the sole writer.
-#[derive(Clone)]
-pub(crate) struct AuthStore {
-    readers: SqlitePool,
-    mutations: MutationSender,
-}
+/// Pure SQL queries and mutations for authentication and admin identity.
+#[derive(Clone, Default)]
+pub(crate) struct AuthSql;
 
-impl AuthStore {
-    pub(crate) const fn new(readers: SqlitePool, mutations: mpsc::Sender<Mutation>) -> Self {
-        Self {
-            readers,
-            mutations: MutationSender::new(mutations),
-        }
-    }
-
-    pub(crate) async fn identity_state(&self) -> Result<IdentityState, AuthLoadError> {
-        let mut transaction = self.readers.begin().await?;
+impl AuthSql {
+    pub(crate) async fn identity_state(
+        &self,
+        readers: &SqlitePool,
+    ) -> Result<IdentityState, AuthLoadError> {
+        let mut transaction = readers.begin().await?;
         let instance = sqlx::query_as::<_, InstanceRow>(
             "SELECT instance_id, version, created_at_ns FROM instance_identity WHERE singleton = 1",
         )
@@ -64,8 +55,12 @@ impl AuthStore {
         })
     }
 
-    pub(crate) async fn user(&self, user_id: UserId) -> Result<Option<StoredUser>, AuthLoadError> {
-        let mut transaction = self.readers.begin().await?;
+    pub(crate) async fn user(
+        &self,
+        readers: &SqlitePool,
+        user_id: UserId,
+    ) -> Result<Option<StoredUser>, AuthLoadError> {
+        let mut transaction = readers.begin().await?;
         let user = load_user(&mut transaction, user_id).await?;
         transaction.commit().await?;
         Ok(user)
@@ -73,12 +68,13 @@ impl AuthStore {
 
     pub(crate) async fn users_page(
         &self,
+        readers: &SqlitePool,
         after: Option<UserId>,
         limit: u16,
     ) -> Result<AuthPage<StoredUser, UserId>, AuthLoadError> {
         validate_page_limit(limit)?;
         let fetch_limit = i64::from(limit) + 1;
-        let mut transaction = self.readers.begin().await?;
+        let mut transaction = readers.begin().await?;
         let identifiers: Vec<Vec<u8>> = match after {
             Some(after) => {
                 sqlx::query_scalar(
@@ -116,9 +112,10 @@ impl AuthStore {
 
     pub(crate) async fn user_credentials(
         &self,
+        readers: &SqlitePool,
         user_id: UserId,
     ) -> Result<Option<Vec<StoredHumanCredential>>, AuthLoadError> {
-        let mut transaction = self.readers.begin().await?;
+        let mut transaction = readers.begin().await?;
         if load_user(&mut transaction, user_id).await?.is_none() {
             transaction.commit().await?;
             return Ok(None);
@@ -151,6 +148,7 @@ impl AuthStore {
     /// Fails startup when the configured provider set would strand an enabled user.
     pub(crate) async fn validate_provider_compatibility(
         &self,
+        readers: &SqlitePool,
         providers: ConfiguredLoginProviders,
     ) -> Result<(), AuthLoadError> {
         let stranded: Option<Vec<u8>> = sqlx::query_scalar(
@@ -164,7 +162,7 @@ impl AuthStore {
         )
         .bind(providers.password)
         .bind(providers.nostr)
-        .fetch_optional(&self.readers)
+        .fetch_optional(readers)
         .await?;
         if let Some(stranded) = stranded {
             return Err(AuthLoadError::EnabledUserWithoutConfiguredCredential {
@@ -176,9 +174,10 @@ impl AuthStore {
 
     pub(crate) async fn password_login(
         &self,
+        readers: &SqlitePool,
         username: &CanonicalUsername,
     ) -> Result<Option<PasswordLoginRecord>, AuthLoadError> {
-        let mut transaction = self.readers.begin().await?;
+        let mut transaction = readers.begin().await?;
         let row = sqlx::query_as::<_, PasswordLoginRow>(
             "SELECT password.user_id, password.canonical_username, password.password_phc, \
                     password.policy_version, password.version AS credential_version, \
@@ -218,9 +217,10 @@ impl AuthStore {
 
     pub(crate) async fn nostr_login(
         &self,
+        readers: &SqlitePool,
         public_key: &NostrPublicKey,
     ) -> Result<Option<NostrLoginRecord>, AuthLoadError> {
-        let mut transaction = self.readers.begin().await?;
+        let mut transaction = readers.begin().await?;
         let row = sqlx::query_as::<_, NostrLoginRow>(
             "SELECT nostr.user_id, nostr.public_key, nostr.version AS credential_version, \
                     users.status, users.version AS user_version \
@@ -254,9 +254,10 @@ impl AuthStore {
 
     pub(crate) async fn browser_session(
         &self,
+        readers: &SqlitePool,
         token_digest: SessionTokenDigest,
     ) -> Result<Option<StoredBrowserSession>, AuthLoadError> {
-        let mut transaction = self.readers.begin().await?;
+        let mut transaction = readers.begin().await?;
         let row = sqlx::query_as::<_, BrowserSessionRow>(
             "SELECT session.session_id, session.user_id, session.provider, \
                     session.csrf_token_digest, session.instance_version, session.version, \
@@ -286,6 +287,7 @@ impl AuthStore {
 
     pub(crate) async fn login_challenge(
         &self,
+        readers: &SqlitePool,
         challenge_id: LoginChallengeId,
     ) -> Result<Option<StoredLoginChallenge>, AuthLoadError> {
         sqlx::query_as::<_, LoginChallengeRow>(
@@ -294,7 +296,7 @@ impl AuthStore {
              FROM login_challenges WHERE challenge_id = ?",
         )
         .bind(challenge_id.as_uuid().as_bytes().as_slice())
-        .fetch_optional(&self.readers)
+        .fetch_optional(readers)
         .await?
         .map(StoredLoginChallenge::try_from)
         .transpose()
@@ -302,9 +304,10 @@ impl AuthStore {
 
     pub(crate) async fn agent_credential(
         &self,
+        readers: &SqlitePool,
         public_key: &NostrPublicKey,
     ) -> Result<Option<StoredAgentCredential>, AuthLoadError> {
-        let mut transaction = self.readers.begin().await?;
+        let mut transaction = readers.begin().await?;
         let row = sqlx::query_as::<_, AgentCredentialRow>(
             "SELECT agent.agent_credential_id, agent.owner_user_id, agent.issuer_user_id, \
                     agent.public_key, agent.label, agent.version, agent.created_at_ns, \
@@ -327,9 +330,10 @@ impl AuthStore {
 
     pub(crate) async fn agent_credential_by_id(
         &self,
+        readers: &SqlitePool,
         credential_id: AgentCredentialId,
     ) -> Result<Option<StoredAgentCredential>, AuthLoadError> {
-        let mut transaction = self.readers.begin().await?;
+        let mut transaction = readers.begin().await?;
         let record = load_agent_credential(&mut transaction, credential_id).await?;
         transaction.commit().await?;
         Ok(record)
@@ -337,12 +341,13 @@ impl AuthStore {
 
     pub(crate) async fn agent_credentials_page(
         &self,
+        readers: &SqlitePool,
         after: Option<AgentCredentialId>,
         limit: u16,
     ) -> Result<AuthPage<StoredAgentCredential, AgentCredentialId>, AuthLoadError> {
         validate_page_limit(limit)?;
         let fetch_limit = i64::from(limit) + 1;
-        let mut transaction = self.readers.begin().await?;
+        let mut transaction = readers.begin().await?;
         let identifiers: Vec<Vec<u8>> = match after {
             Some(after) => {
                 sqlx::query_scalar(
@@ -389,6 +394,7 @@ impl AuthStore {
 
     pub(crate) async fn audit_events_page(
         &self,
+        readers: &SqlitePool,
         after: Option<AdminAuditEventId>,
         limit: u16,
     ) -> Result<AuthPage<StoredAdminAuditEvent, AdminAuditEventId>, AuthLoadError> {
@@ -400,7 +406,7 @@ impl AuthStore {
                     "SELECT occurred_at_ns FROM admin_audit_events WHERE audit_event_id = ?",
                 )
                 .bind(after.as_uuid().as_bytes().as_slice())
-                .fetch_optional(&self.readers)
+                .fetch_optional(readers)
                 .await?
                 .ok_or(AuthLoadError::CursorNotFound)?;
                 sqlx::query_as::<_, AdminAuditEventRow>(
@@ -415,7 +421,7 @@ impl AuthStore {
                 .bind(occurred_at)
                 .bind(after.as_uuid().as_bytes().as_slice())
                 .bind(fetch_limit)
-                .fetch_all(&self.readers)
+                .fetch_all(readers)
                 .await?
             }
             None => {
@@ -427,7 +433,7 @@ impl AuthStore {
                  ORDER BY occurred_at_ns DESC, audit_event_id DESC LIMIT ?",
                 )
                 .bind(fetch_limit)
-                .fetch_all(&self.readers)
+                .fetch_all(readers)
                 .await?
             }
         };
@@ -447,212 +453,114 @@ impl AuthStore {
 
     pub(crate) async fn record_admin_audit_failure(
         &self,
+        conn: &mut SqliteConnection,
         command: RecordAdminAuditFailure,
-    ) -> Result<(), AuthMutationError> {
-        self.mutations
-            .send(
-                |respond_to| Mutation::RecordAdminAuditFailure {
-                    command,
-                    respond_to,
-                },
-                AuthCommandError::OutcomeUnknown,
-            )
-            .await
+    ) -> Result<(), AuthApplyError> {
+        record_admin_audit_failure(conn, command).await
     }
 
     pub(crate) async fn bootstrap_identity(
         &self,
+        conn: &mut SqliteConnection,
         command: BootstrapIdentity,
-    ) -> Result<BootstrapIdentityResult, AuthMutationError> {
-        self.mutations
-            .send(
-                |respond_to| Mutation::BootstrapIdentity {
-                    command,
-                    respond_to,
-                },
-                AuthCommandError::OutcomeUnknown,
-            )
-            .await
+    ) -> Result<BootstrapIdentityResult, AuthApplyError> {
+        bootstrap_identity(conn, command).await
     }
 
     pub(crate) async fn create_user(
         &self,
+        conn: &mut SqliteConnection,
         command: CreateUser,
-    ) -> Result<UserMutationResult, AuthMutationError> {
-        self.mutations
-            .send(
-                |respond_to| Mutation::CreateUser {
-                    command,
-                    respond_to,
-                },
-                AuthCommandError::OutcomeUnknown,
-            )
-            .await
+    ) -> Result<UserMutationResult, AuthApplyError> {
+        create_user(conn, command).await
     }
 
     pub(crate) async fn set_user_status(
         &self,
+        conn: &mut SqliteConnection,
         command: SetUserStatus,
-    ) -> Result<UserMutationResult, AuthMutationError> {
-        self.mutations
-            .send(
-                |respond_to| Mutation::SetUserStatus {
-                    command,
-                    respond_to,
-                },
-                AuthCommandError::OutcomeUnknown,
-            )
-            .await
+    ) -> Result<UserMutationResult, AuthApplyError> {
+        set_user_status(conn, command).await
     }
 
     pub(crate) async fn replace_user_roles(
         &self,
+        conn: &mut SqliteConnection,
         command: ReplaceUserRoles,
-    ) -> Result<UserMutationResult, AuthMutationError> {
-        self.mutations
-            .send(
-                |respond_to| Mutation::ReplaceUserRoles {
-                    command,
-                    respond_to,
-                },
-                AuthCommandError::OutcomeUnknown,
-            )
-            .await
+    ) -> Result<UserMutationResult, AuthApplyError> {
+        replace_user_roles(conn, command).await
     }
 
     pub(crate) async fn put_human_credential(
         &self,
+        conn: &mut SqliteConnection,
         command: PutHumanCredential,
-    ) -> Result<UserMutationResult, AuthMutationError> {
-        self.mutations
-            .send(
-                |respond_to| Mutation::PutHumanCredential {
-                    command,
-                    respond_to,
-                },
-                AuthCommandError::OutcomeUnknown,
-            )
-            .await
+    ) -> Result<UserMutationResult, AuthApplyError> {
+        put_human_credential(conn, command).await
     }
 
     pub(crate) async fn remove_human_credential(
         &self,
+        conn: &mut SqliteConnection,
         command: RemoveHumanCredential,
-    ) -> Result<UserMutationResult, AuthMutationError> {
-        self.mutations
-            .send(
-                |respond_to| Mutation::RemoveHumanCredential {
-                    command,
-                    respond_to,
-                },
-                AuthCommandError::OutcomeUnknown,
-            )
-            .await
+    ) -> Result<UserMutationResult, AuthApplyError> {
+        remove_human_credential(conn, command).await
     }
 
     pub(crate) async fn create_login_challenge(
         &self,
+        conn: &mut SqliteConnection,
         command: CreateLoginChallenge,
-    ) -> Result<StoredLoginChallenge, AuthMutationError> {
-        self.mutations
-            .send(
-                |respond_to| Mutation::CreateLoginChallenge {
-                    command,
-                    respond_to,
-                },
-                AuthCommandError::OutcomeUnknown,
-            )
-            .await
+    ) -> Result<StoredLoginChallenge, AuthApplyError> {
+        create_login_challenge(conn, command).await
     }
 
     pub(crate) async fn create_browser_session(
         &self,
+        conn: &mut SqliteConnection,
         command: CreateBrowserSession,
-    ) -> Result<BrowserSessionMutationResult, AuthMutationError> {
-        self.mutations
-            .send(
-                |respond_to| Mutation::CreateBrowserSession {
-                    command,
-                    respond_to,
-                },
-                AuthCommandError::OutcomeUnknown,
-            )
-            .await
+    ) -> Result<BrowserSessionMutationResult, AuthApplyError> {
+        create_browser_session(conn, command).await
     }
 
     pub(crate) async fn revoke_browser_session(
         &self,
+        conn: &mut SqliteConnection,
         command: RevokeBrowserSession,
-    ) -> Result<BrowserSessionMutationResult, AuthMutationError> {
-        self.mutations
-            .send(
-                |respond_to| Mutation::RevokeBrowserSession {
-                    command,
-                    respond_to,
-                },
-                AuthCommandError::OutcomeUnknown,
-            )
-            .await
+    ) -> Result<BrowserSessionMutationResult, AuthApplyError> {
+        revoke_browser_session(conn, command).await
     }
 
     pub(crate) async fn register_agent_credential(
         &self,
+        conn: &mut SqliteConnection,
         command: RegisterAgentCredential,
-    ) -> Result<AgentCredentialMutationResult, AuthMutationError> {
-        self.mutations
-            .send(
-                |respond_to| Mutation::RegisterAgentCredential {
-                    command,
-                    respond_to,
-                },
-                AuthCommandError::OutcomeUnknown,
-            )
-            .await
+    ) -> Result<AgentCredentialMutationResult, AuthApplyError> {
+        register_agent_credential(conn, command).await
     }
 
     pub(crate) async fn replace_agent_scopes(
         &self,
+        conn: &mut SqliteConnection,
         command: ReplaceAgentScopes,
-    ) -> Result<AgentCredentialMutationResult, AuthMutationError> {
-        self.mutations
-            .send(
-                |respond_to| Mutation::ReplaceAgentScopes {
-                    command,
-                    respond_to,
-                },
-                AuthCommandError::OutcomeUnknown,
-            )
-            .await
+    ) -> Result<AgentCredentialMutationResult, AuthApplyError> {
+        replace_agent_scopes(conn, command).await
     }
 
     pub(crate) async fn revoke_agent_credential(
         &self,
+        conn: &mut SqliteConnection,
         command: RevokeAgentCredential,
-    ) -> Result<AgentCredentialMutationResult, AuthMutationError> {
-        self.mutations
-            .send(
-                |respond_to| Mutation::RevokeAgentCredential {
-                    command,
-                    respond_to,
-                },
-                AuthCommandError::OutcomeUnknown,
-            )
-            .await
+    ) -> Result<AgentCredentialMutationResult, AuthApplyError> {
+        revoke_agent_credential(conn, command).await
     }
 
     pub(crate) async fn accept_agent_proof(
         &self,
+        conn: &mut SqliteConnection,
         command: AcceptAgentProof,
-    ) -> Result<AgentCredentialMutationResult, AuthMutationError> {
-        self.mutations
-            .send(
-                |respond_to| Mutation::AcceptAgentProof {
-                    command,
-                    respond_to,
-                },
-                AuthCommandError::OutcomeUnknown,
-            )
-            .await
+    ) -> Result<AgentCredentialMutationResult, AuthApplyError> {
+        accept_agent_proof(conn, command).await
     }
 }
 
@@ -1186,7 +1094,7 @@ impl AgentCredentialRow {
 }
 
 async fn load_agent_credential(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     credential_id: AgentCredentialId,
 ) -> Result<Option<StoredAgentCredential>, AuthLoadError> {
     let row = sqlx::query_as::<_, AgentCredentialRow>(
@@ -1199,7 +1107,7 @@ async fn load_agent_credential(
          WHERE agent.agent_credential_id = ?",
     )
     .bind(credential_id.as_uuid().as_bytes().as_slice())
-    .fetch_optional(&mut **transaction)
+    .fetch_optional(&mut *transaction)
     .await?;
     match row {
         Some(row) => Ok(Some(rehydrate_agent_credential(transaction, row).await?)),
@@ -1208,7 +1116,7 @@ async fn load_agent_credential(
 }
 
 async fn rehydrate_agent_credential(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     row: AgentCredentialRow,
 ) -> Result<StoredAgentCredential, AuthLoadError> {
     let credential_id = agent_credential_id(&row.agent_credential_id)?;
@@ -1219,7 +1127,7 @@ async fn rehydrate_agent_credential(
 }
 
 async fn load_user(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     user: UserId,
 ) -> Result<Option<StoredUser>, AuthLoadError> {
     let row = sqlx::query_as::<_, UserRow>(
@@ -1232,7 +1140,7 @@ async fn load_user(
          FROM users WHERE users.user_id = ?",
     )
     .bind(user.as_uuid().as_bytes().as_slice())
-    .fetch_optional(&mut **transaction)
+    .fetch_optional(&mut *transaction)
     .await?;
     let Some(row) = row else {
         return Ok(None);
@@ -1255,13 +1163,13 @@ async fn load_user(
 }
 
 async fn load_roles(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     user_id: UserId,
 ) -> Result<BTreeSet<UserRole>, AuthLoadError> {
     let values: Vec<String> =
         sqlx::query_scalar("SELECT role FROM user_roles WHERE user_id = ? ORDER BY role")
             .bind(user_id.as_uuid().as_bytes().as_slice())
-            .fetch_all(&mut **transaction)
+            .fetch_all(&mut *transaction)
             .await?;
     values
         .into_iter()
@@ -1270,14 +1178,14 @@ async fn load_roles(
 }
 
 async fn load_agent_scopes(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     credential_id: AgentCredentialId,
 ) -> Result<BTreeSet<AdminScope>, AuthLoadError> {
     let values: Vec<String> = sqlx::query_scalar(
         "SELECT scope FROM agent_credential_scopes WHERE agent_credential_id = ? ORDER BY scope",
     )
     .bind(credential_id.as_uuid().as_bytes().as_slice())
-    .fetch_all(&mut **transaction)
+    .fetch_all(&mut *transaction)
     .await?;
     values
         .into_iter()
@@ -1410,14 +1318,6 @@ pub(crate) enum AuthLoadError {
     InvalidAuditOutcome,
     #[error("stored audit text is invalid")]
     InvalidAuditText,
-}
-
-#[derive(Debug, Error)]
-pub(crate) enum AuthMutationError {
-    #[error(transparent)]
-    Admission(#[from] DatabaseAdmissionError),
-    #[error(transparent)]
-    Command(#[from] AuthCommandError),
 }
 
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
@@ -1859,7 +1759,7 @@ pub(crate) struct AgentCredentialMutationResult {
 }
 
 pub(crate) async fn record_admin_audit_failure(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     command: RecordAdminAuditFailure,
 ) -> Result<(), AuthApplyError> {
     validate_audit_text(&command.action, MAX_AUDIT_ACTION_BYTES)?;
@@ -1881,7 +1781,7 @@ pub(crate) async fn record_admin_audit_failure(
 }
 
 pub(crate) async fn bootstrap_identity(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     command: BootstrapIdentity,
 ) -> Result<BootstrapIdentityResult, AuthApplyError> {
     if !command
@@ -1892,10 +1792,10 @@ pub(crate) async fn bootstrap_identity(
     }
     let timestamp = command_timestamp(command.occurred_at)?;
     let instance_count: i64 = sqlx::query_scalar("SELECT count(*) FROM instance_identity")
-        .fetch_one(&mut **transaction)
+        .fetch_one(&mut *transaction)
         .await?;
     let user_count: i64 = sqlx::query_scalar("SELECT count(*) FROM users")
-        .fetch_one(&mut **transaction)
+        .fetch_one(&mut *transaction)
         .await?;
     if instance_count != 0 || user_count != 0 {
         return Err(AuthCommandError::AlreadyBootstrapped.into());
@@ -1907,7 +1807,7 @@ pub(crate) async fn bootstrap_identity(
     )
     .bind(command.instance_id.as_uuid().as_bytes().as_slice())
     .bind(timestamp)
-    .execute(&mut **transaction)
+    .execute(&mut *transaction)
     .await?;
     sqlx::query(
         "INSERT INTO users (user_id, status, version, created_at_ns, updated_at_ns) \
@@ -1916,7 +1816,7 @@ pub(crate) async fn bootstrap_identity(
     .bind(command.owner_user_id.as_uuid().as_bytes().as_slice())
     .bind(timestamp)
     .bind(timestamp)
-    .execute(&mut **transaction)
+    .execute(&mut *transaction)
     .await?;
     sqlx::query(
         "INSERT INTO user_roles (user_id, role, assigned_by_user_id, assigned_at_ns) \
@@ -1924,7 +1824,7 @@ pub(crate) async fn bootstrap_identity(
     )
     .bind(command.owner_user_id.as_uuid().as_bytes().as_slice())
     .bind(timestamp)
-    .execute(&mut **transaction)
+    .execute(&mut *transaction)
     .await?;
     insert_new_credential(
         transaction,
@@ -1942,7 +1842,7 @@ pub(crate) async fn bootstrap_identity(
     .bind(command.audit_event_id.as_uuid().as_bytes().as_slice())
     .bind(timestamp)
     .bind(command.owner_user_id.as_uuid().as_bytes().as_slice())
-    .execute(&mut **transaction)
+    .execute(&mut *transaction)
     .await?;
 
     Ok(BootstrapIdentityResult {
@@ -1956,7 +1856,7 @@ pub(crate) async fn bootstrap_identity(
 }
 
 pub(crate) async fn create_user(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     command: CreateUser,
 ) -> Result<UserMutationResult, AuthApplyError> {
     require_mutation_actor(
@@ -2013,7 +1913,7 @@ pub(crate) async fn create_user(
     .bind(command.status.as_str())
     .bind(timestamp)
     .bind(timestamp)
-    .execute(&mut **transaction)
+    .execute(&mut *transaction)
     .await;
     map_conflict(insertion)?;
 
@@ -2026,7 +1926,7 @@ pub(crate) async fn create_user(
         .bind(role.as_str())
         .bind(command.created_by_user_id.as_uuid().as_bytes().as_slice())
         .bind(timestamp)
-        .execute(&mut **transaction)
+        .execute(&mut *transaction)
         .await?;
     }
     for credential in command.credentials {
@@ -2049,7 +1949,7 @@ pub(crate) async fn create_user(
 }
 
 pub(crate) async fn set_user_status(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     command: SetUserStatus,
 ) -> Result<UserMutationResult, AuthApplyError> {
     require_mutation_actor(
@@ -2098,7 +1998,7 @@ pub(crate) async fn set_user_status(
     .bind(command_timestamp(command.occurred_at)?)
     .bind(command.user_id.as_uuid().as_bytes().as_slice())
     .bind(version_i64(command.expected_version)?)
-    .execute(&mut **transaction)
+    .execute(&mut *transaction)
     .await?;
     require_one_row(result.rows_affected())?;
     if command.status == UserStatus::Disabled {
@@ -2122,7 +2022,7 @@ pub(crate) async fn set_user_status(
 }
 
 pub(crate) async fn replace_user_roles(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     command: ReplaceUserRoles,
 ) -> Result<UserMutationResult, AuthApplyError> {
     require_mutation_actor(
@@ -2172,7 +2072,7 @@ pub(crate) async fn replace_user_roles(
     .bind(assigned_at)
     .bind(command.user_id.as_uuid().as_bytes().as_slice())
     .bind(version_i64(command.expected_version)?)
-    .execute(&mut **transaction)
+    .execute(&mut *transaction)
     .await?;
     require_one_row(result.rows_affected())?;
     user_mutation_result(
@@ -2192,7 +2092,7 @@ pub(crate) async fn replace_user_roles(
 }
 
 pub(crate) async fn put_human_credential(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     command: PutHumanCredential,
 ) -> Result<UserMutationResult, AuthApplyError> {
     require_mutation_actor(
@@ -2241,7 +2141,7 @@ pub(crate) async fn put_human_credential(
     .bind(command_timestamp(command.occurred_at)?)
     .bind(command.user_id.as_uuid().as_bytes().as_slice())
     .bind(version_i64(user.version)?)
-    .execute(&mut **transaction)
+    .execute(&mut *transaction)
     .await?;
     require_one_row(updated.rows_affected())?;
     user_mutation_result(
@@ -2261,7 +2161,7 @@ pub(crate) async fn put_human_credential(
 }
 
 pub(crate) async fn remove_human_credential(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     command: RemoveHumanCredential,
 ) -> Result<UserMutationResult, AuthApplyError> {
     require_mutation_actor(
@@ -2316,7 +2216,7 @@ pub(crate) async fn remove_human_credential(
     .bind(command_timestamp(command.occurred_at)?)
     .bind(command.user_id.as_uuid().as_bytes().as_slice())
     .bind(version_i64(user.version)?)
-    .execute(&mut **transaction)
+    .execute(&mut *transaction)
     .await?;
     require_one_row(updated.rows_affected())?;
     user_mutation_result(
@@ -2336,7 +2236,7 @@ pub(crate) async fn remove_human_credential(
 }
 
 pub(crate) async fn create_login_challenge(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     command: CreateLoginChallenge,
 ) -> Result<StoredLoginChallenge, AuthApplyError> {
     require_bootstrapped(transaction).await?;
@@ -2349,7 +2249,7 @@ pub(crate) async fn create_login_challenge(
          WHERE consumed_at_ns IS NULL AND expires_at_ns > ?",
     )
     .bind(command_timestamp(command.created_at)?)
-    .fetch_one(&mut **transaction)
+    .fetch_one(&mut *transaction)
     .await?;
     if live >= MAX_LIVE_LOGIN_CHALLENGES {
         return Err(AuthCommandError::ChallengeCapacity.into());
@@ -2364,7 +2264,7 @@ pub(crate) async fn create_login_challenge(
     .bind(command.challenge_digest.as_bytes().as_slice())
     .bind(command_timestamp(command.created_at)?)
     .bind(command_timestamp(command.expires_at)?)
-    .execute(&mut **transaction)
+    .execute(&mut *transaction)
     .await;
     map_conflict(insertion)?;
     Ok(StoredLoginChallenge {
@@ -2389,7 +2289,7 @@ fn validate_browser_session(command: &CreateBrowserSession) -> Result<(), AuthAp
 }
 
 async fn require_browser_session_capacity(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     authenticated_at: OffsetDateTime,
 ) -> Result<(), AuthApplyError> {
     cleanup_login_challenges(transaction, authenticated_at).await?;
@@ -2399,7 +2299,7 @@ async fn require_browser_session_capacity(
          WHERE revoked_at_ns IS NULL AND expires_at_ns > ?",
     )
     .bind(command_timestamp(authenticated_at)?)
-    .fetch_one(&mut **transaction)
+    .fetch_one(&mut *transaction)
     .await?;
     if live_sessions >= MAX_LIVE_BROWSER_SESSIONS {
         Err(AuthCommandError::SessionCapacity.into())
@@ -2409,18 +2309,18 @@ async fn require_browser_session_capacity(
 }
 
 async fn current_instance_version(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
 ) -> Result<u64, AuthApplyError> {
     let version: i64 =
         sqlx::query_scalar("SELECT version FROM instance_identity WHERE singleton = 1")
-            .fetch_optional(&mut **transaction)
+            .fetch_optional(&mut *transaction)
             .await?
             .ok_or(AuthCommandError::BootstrapRequired)?;
     positive_u64(version).ok_or(AuthApplyError::CorruptStoredState)
 }
 
 async fn authenticate_browser_session(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     user: &StoredUser,
     evidence: &SessionAuthenticationEvidence,
     authenticated_at: OffsetDateTime,
@@ -2462,7 +2362,7 @@ async fn authenticate_browser_session(
             .bind(challenge_id.as_uuid().as_bytes().as_slice())
             .bind(challenge_digest.as_bytes().as_slice())
             .bind(authenticated_at_ns)
-            .execute(&mut **transaction)
+            .execute(&mut *transaction)
             .await?;
             if result.rows_affected() != 1 {
                 return Err(AuthCommandError::InvalidChallenge.into());
@@ -2481,7 +2381,7 @@ async fn authenticate_browser_session(
 }
 
 pub(crate) async fn create_browser_session(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     command: CreateBrowserSession,
 ) -> Result<BrowserSessionMutationResult, AuthApplyError> {
     validate_browser_session(&command)?;
@@ -2516,7 +2416,7 @@ pub(crate) async fn create_browser_session(
     .bind(command_timestamp(command.fresh_until)?)
     .bind(command_timestamp(command.expires_at)?)
     .bind(command_timestamp(command.authenticated_at)?)
-    .execute(&mut **transaction)
+    .execute(&mut *transaction)
     .await;
     map_conflict(insertion)?;
     append_audit_event(
@@ -2543,7 +2443,7 @@ pub(crate) async fn create_browser_session(
 }
 
 pub(crate) async fn revoke_browser_session(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     command: RevokeBrowserSession,
 ) -> Result<BrowserSessionMutationResult, AuthApplyError> {
     let current: Option<(Vec<u8>, i64, i64, Option<i64>)> = sqlx::query_as(
@@ -2551,7 +2451,7 @@ pub(crate) async fn revoke_browser_session(
          FROM browser_sessions WHERE session_id = ?",
     )
     .bind(command.session_id.as_uuid().as_bytes().as_slice())
-    .fetch_optional(&mut **transaction)
+    .fetch_optional(&mut *transaction)
     .await?;
     let (stored_user_id, current_version, authenticated_at, revoked_at) =
         current.ok_or(AuthCommandError::NotFound)?;
@@ -2575,7 +2475,7 @@ pub(crate) async fn revoke_browser_session(
     .bind(version_i64(next)?)
     .bind(command.session_id.as_uuid().as_bytes().as_slice())
     .bind(version_i64(command.expected_version)?)
-    .execute(&mut **transaction)
+    .execute(&mut *transaction)
     .await?;
     require_one_row(result.rows_affected())?;
     append_audit_event(
@@ -2602,7 +2502,7 @@ pub(crate) async fn revoke_browser_session(
 }
 
 pub(crate) async fn register_agent_credential(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     command: RegisterAgentCredential,
 ) -> Result<AgentCredentialMutationResult, AuthApplyError> {
     require_mutation_actor(
@@ -2654,7 +2554,7 @@ pub(crate) async fn register_agent_credential(
     )
     .bind(command.owner_user_id.as_uuid().as_bytes().as_slice())
     .bind(command_timestamp(command.created_at)?)
-    .fetch_one(&mut **transaction)
+    .fetch_one(&mut *transaction)
     .await?;
     if live_credentials >= MAX_LIVE_AGENT_CREDENTIALS_PER_USER {
         return Err(AuthCommandError::AgentCredentialCapacity.into());
@@ -2672,7 +2572,7 @@ pub(crate) async fn register_agent_credential(
     .bind(command.label.as_ref())
     .bind(command_timestamp(command.created_at)?)
     .bind(command.expires_at.map(command_timestamp).transpose()?)
-    .execute(&mut **transaction)
+    .execute(&mut *transaction)
     .await;
     map_conflict(insertion)?;
     insert_agent_scopes(transaction, command.credential_id, &command.scopes).await?;
@@ -2698,7 +2598,7 @@ struct AgentScopeReplacementTarget {
 }
 
 async fn load_agent_scope_replacement_target(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     credential_id: AgentCredentialId,
     expected_version: u64,
 ) -> Result<AgentScopeReplacementTarget, AuthApplyError> {
@@ -2707,7 +2607,7 @@ async fn load_agent_scope_replacement_target(
          WHERE agent_credential_id = ?",
     )
     .bind(credential_id.as_uuid().as_bytes().as_slice())
-    .fetch_optional(&mut **transaction)
+    .fetch_optional(&mut *transaction)
     .await?;
     let (owner, version, revoked_at) = row.ok_or(AuthCommandError::NotFound)?;
     let target = AgentScopeReplacementTarget {
@@ -2722,7 +2622,7 @@ async fn load_agent_scope_replacement_target(
 }
 
 async fn replace_stored_agent_scopes(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     credential_id: AgentCredentialId,
     expected_version: u64,
     next_version: u64,
@@ -2730,7 +2630,7 @@ async fn replace_stored_agent_scopes(
 ) -> Result<(), AuthApplyError> {
     sqlx::query("DELETE FROM agent_credential_scopes WHERE agent_credential_id = ?")
         .bind(credential_id.as_uuid().as_bytes().as_slice())
-        .execute(&mut **transaction)
+        .execute(&mut *transaction)
         .await?;
     insert_agent_scopes(transaction, credential_id, scopes).await?;
     let result = sqlx::query(
@@ -2740,13 +2640,13 @@ async fn replace_stored_agent_scopes(
     .bind(version_i64(next_version)?)
     .bind(credential_id.as_uuid().as_bytes().as_slice())
     .bind(version_i64(expected_version)?)
-    .execute(&mut **transaction)
+    .execute(&mut *transaction)
     .await?;
     require_one_row(result.rows_affected())
 }
 
 pub(crate) async fn replace_agent_scopes(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     command: ReplaceAgentScopes,
 ) -> Result<AgentCredentialMutationResult, AuthApplyError> {
     require_mutation_actor(
@@ -2818,7 +2718,7 @@ pub(crate) async fn replace_agent_scopes(
 }
 
 pub(crate) async fn revoke_agent_credential(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     command: RevokeAgentCredential,
 ) -> Result<AgentCredentialMutationResult, AuthApplyError> {
     require_mutation_actor(
@@ -2845,7 +2745,7 @@ pub(crate) async fn revoke_agent_credential(
         "SELECT owner_user_id FROM agent_credentials WHERE agent_credential_id = ?",
     )
     .bind(command.credential_id.as_uuid().as_bytes().as_slice())
-    .fetch_optional(&mut **transaction)
+    .fetch_optional(&mut *transaction)
     .await?
     .ok_or(AuthCommandError::NotFound)?;
     require_user_management_authority(
@@ -2868,7 +2768,7 @@ pub(crate) async fn revoke_agent_credential(
     .bind(command.credential_id.as_uuid().as_bytes().as_slice())
     .bind(version_i64(command.expected_version)?)
     .bind(command_timestamp(command.revoked_at)?)
-    .execute(&mut **transaction)
+    .execute(&mut *transaction)
     .await?;
     if result.rows_affected() != 1 {
         return Err(classify_agent_version(
@@ -2898,7 +2798,7 @@ pub(crate) async fn revoke_agent_credential(
 type AgentProofRow = (Vec<u8>, i64, Option<i64>, Option<i64>, i64);
 
 pub(crate) async fn accept_agent_proof(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     command: AcceptAgentProof,
 ) -> Result<AgentCredentialMutationResult, AuthApplyError> {
     let row: Option<AgentProofRow> = sqlx::query_as(
@@ -2909,7 +2809,7 @@ pub(crate) async fn accept_agent_proof(
          WHERE agent.agent_credential_id = ? AND users.status = 'enabled'",
     )
     .bind(command.credential_id.as_uuid().as_bytes().as_slice())
-    .fetch_optional(&mut **transaction)
+    .fetch_optional(&mut *transaction)
     .await?;
     let (owner, version, expires_at, revoked_at, owner_version) =
         row.ok_or(AuthCommandError::NotFound)?;
@@ -2942,7 +2842,7 @@ pub(crate) async fn accept_agent_proof(
     .bind(command_timestamp(command.accepted_at)?)
     .bind(command_timestamp(command.accepted_at)?)
     .bind(command.credential_id.as_uuid().as_bytes().as_slice())
-    .execute(&mut **transaction)
+    .execute(&mut *transaction)
     .await?;
     let _ = owner;
     Ok(AgentCredentialMutationResult {
@@ -2952,7 +2852,7 @@ pub(crate) async fn accept_agent_proof(
 }
 
 async fn replay_identity_mutation(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     audit: &MutationAuditContext,
     action: &'static str,
     fingerprint: CommandFingerprint,
@@ -2967,7 +2867,7 @@ async fn replay_identity_mutation(
          WHERE receipt.idempotency_key = ?",
     )
     .bind(audit.idempotency_key.0.as_bytes().as_slice())
-    .fetch_optional(&mut **transaction)
+    .fetch_optional(&mut *transaction)
     .await?;
     let Some(row) = row else {
         let claimed: bool = sqlx::query_scalar(
@@ -2976,7 +2876,7 @@ async fn replay_identity_mutation(
              )",
         )
         .bind(audit.idempotency_key.0.as_bytes().as_slice())
-        .fetch_one(&mut **transaction)
+        .fetch_one(&mut *transaction)
         .await?;
         return if claimed {
             Err(AuthCommandError::IdempotencyConflict.into())
@@ -3017,7 +2917,7 @@ async fn replay_identity_mutation(
 }
 
 async fn require_mutation_actor(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     audit: &MutationAuditContext,
     expected_user_id: UserId,
     required_scope: AdminScope,
@@ -3059,7 +2959,7 @@ fn agent_mutation_result(
 }
 
 async fn complete_identity_mutation(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     audit: MutationAuditContext,
     occurred_at: OffsetDateTime,
     action: &'static str,
@@ -3080,7 +2980,7 @@ async fn complete_identity_mutation(
     .bind(result.identifier().as_bytes().to_vec())
     .bind(version_i64(result.version())?)
     .bind(command_timestamp(occurred_at)?)
-    .execute(&mut **transaction)
+    .execute(&mut *transaction)
     .await;
     match insertion {
         Ok(_) => Ok(result),
@@ -3092,7 +2992,7 @@ async fn complete_identity_mutation(
 }
 
 pub(crate) async fn append_success_audit(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     audit: &MutationAuditContext,
     occurred_at: OffsetDateTime,
     action: &'static str,
@@ -3125,7 +3025,7 @@ struct AuditEventInsert<'a> {
 }
 
 async fn append_audit_event(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     insert: AuditEventInsert<'_>,
 ) -> Result<(), AuthApplyError> {
     validate_audit_text(insert.action, MAX_AUDIT_ACTION_BYTES)?;
@@ -3165,18 +3065,16 @@ async fn append_audit_event(
     .bind(insert.action)
     .bind(insert.outcome)
     .bind(insert.reason_code)
-    .execute(&mut **transaction)
+    .execute(&mut *transaction)
     .await;
     map_conflict(insertion)?;
     Ok(())
 }
 
-async fn require_bootstrapped(
-    transaction: &mut Transaction<'_, Sqlite>,
-) -> Result<(), AuthApplyError> {
+async fn require_bootstrapped(transaction: &mut SqliteConnection) -> Result<(), AuthApplyError> {
     let exists: bool =
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM instance_identity WHERE singleton = 1)")
-            .fetch_one(&mut **transaction)
+            .fetch_one(&mut *transaction)
             .await?;
     if exists {
         Ok(())
@@ -3186,7 +3084,7 @@ async fn require_bootstrapped(
 }
 
 async fn required_user(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     user_id: UserId,
 ) -> Result<StoredUser, AuthApplyError> {
     load_user(transaction, user_id)
@@ -3196,7 +3094,7 @@ async fn required_user(
 }
 
 pub(crate) async fn require_user_scope(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     user_id: UserId,
     scope: AdminScope,
 ) -> Result<(), AuthApplyError> {
@@ -3212,23 +3110,23 @@ pub(crate) async fn require_user_scope(
 
 /// Explicit offline restore acceptance invalidates every previously issued proof.
 pub(crate) async fn invalidate_restored_credentials(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     restore_id: Uuid,
     now: OffsetDateTime,
 ) -> Result<(), AuthApplyError> {
     let timestamp = command_timestamp(now)?;
     sqlx::query("UPDATE instance_identity SET version = version + 1 WHERE singleton = 1")
-        .execute(&mut **transaction)
+        .execute(&mut *transaction)
         .await?;
     sqlx::query("UPDATE browser_sessions SET revoked_at_ns = max(authenticated_at_ns, ?), version = version + 1 WHERE revoked_at_ns IS NULL")
-        .bind(timestamp).execute(&mut **transaction).await?;
+        .bind(timestamp).execute(&mut *transaction).await?;
     sqlx::query("UPDATE agent_credentials SET revoked_at_ns = max(created_at_ns, ?), version = version + 1 WHERE revoked_at_ns IS NULL")
-        .bind(timestamp).execute(&mut **transaction).await?;
+        .bind(timestamp).execute(&mut *transaction).await?;
     sqlx::query("DELETE FROM login_challenges")
-        .execute(&mut **transaction)
+        .execute(&mut *transaction)
         .await?;
     sqlx::query("DELETE FROM nip98_replay_events")
-        .execute(&mut **transaction)
+        .execute(&mut *transaction)
         .await?;
     append_success_audit(
         transaction,
@@ -3246,7 +3144,7 @@ pub(crate) async fn invalidate_restored_credentials(
 
 /// Campaign authorization is an Owner-only human action, independent of grants.
 pub(crate) async fn require_fresh_browser_owner(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     principal: &AuditPrincipalReference,
     now: OffsetDateTime,
 ) -> Result<UserId, AuthApplyError> {
@@ -3261,7 +3159,7 @@ pub(crate) async fn require_fresh_browser_owner(
 /// Long-running approved campaigns retain authority only while their approving
 /// human remains an enabled Owner. This does not extend browser freshness.
 pub(crate) async fn require_enabled_owner(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     user_id: UserId,
 ) -> Result<(), AuthApplyError> {
     let user = required_user(transaction, user_id).await?;
@@ -3272,7 +3170,7 @@ pub(crate) async fn require_enabled_owner(
 }
 
 pub(crate) async fn require_fresh_browser_scope(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     principal: &AuditPrincipalReference,
     scope: AdminScope,
     now: OffsetDateTime,
@@ -3286,7 +3184,7 @@ pub(crate) async fn require_fresh_browser_scope(
     )
     .bind(session_id.as_uuid().as_bytes().as_slice())
     .bind(command_timestamp(now)?)
-    .fetch_one(&mut **transaction)
+    .fetch_one(&mut *transaction)
     .await?;
     if fresh {
         Ok(())
@@ -3296,7 +3194,7 @@ pub(crate) async fn require_fresh_browser_scope(
 }
 
 pub(crate) async fn require_principal_scope(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     principal: &AuditPrincipalReference,
     scope: AdminScope,
     now: OffsetDateTime,
@@ -3321,7 +3219,7 @@ pub(crate) async fn require_principal_scope(
             .bind(user_id.as_uuid().as_bytes().as_slice())
             .bind(now)
             .bind(now)
-            .fetch_one(&mut **transaction)
+            .fetch_one(&mut *transaction)
             .await?;
             if !active {
                 return Err(AuthCommandError::ScopeEscalation.into());
@@ -3349,7 +3247,7 @@ pub(crate) async fn require_principal_scope(
             .bind(now)
             .bind(now)
             .bind(scope.as_str())
-            .fetch_one(&mut **transaction)
+            .fetch_one(&mut *transaction)
             .await?;
             if !active_with_scope {
                 return Err(AuthCommandError::ScopeEscalation.into());
@@ -3368,7 +3266,7 @@ pub(crate) async fn require_principal_scope(
 }
 
 async fn require_user_management_authority(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     actor_user_id: UserId,
     target_user_id: UserId,
     scope: AdminScope,
@@ -3412,7 +3310,7 @@ fn validate_new_credentials(credentials: &[NewHumanCredential]) -> Result<(), Au
 }
 
 async fn validate_user_status_replacement(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     user: &StoredUser,
     next_status: UserStatus,
     providers: ConfiguredLoginProviders,
@@ -3434,7 +3332,7 @@ async fn validate_user_status_replacement(
 }
 
 async fn validate_user_role_replacement(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     user: &StoredUser,
     next_roles: &BTreeSet<UserRole>,
     occurred_at: OffsetDateTime,
@@ -3452,7 +3350,7 @@ async fn validate_user_role_replacement(
 }
 
 async fn replace_stored_user_roles(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     user_id: UserId,
     assigned_by_user_id: UserId,
     roles: &BTreeSet<UserRole>,
@@ -3460,7 +3358,7 @@ async fn replace_stored_user_roles(
 ) -> Result<(), AuthApplyError> {
     sqlx::query("DELETE FROM user_roles WHERE user_id = ?")
         .bind(user_id.as_uuid().as_bytes().as_slice())
-        .execute(&mut **transaction)
+        .execute(&mut *transaction)
         .await?;
     for role in roles {
         sqlx::query(
@@ -3471,7 +3369,7 @@ async fn replace_stored_user_roles(
         .bind(role.as_str())
         .bind(assigned_by_user_id.as_uuid().as_bytes().as_slice())
         .bind(assigned_at)
-        .execute(&mut **transaction)
+        .execute(&mut *transaction)
         .await?;
     }
     Ok(())
@@ -3483,7 +3381,7 @@ fn user_has_accepted_credential(user: &StoredUser, providers: ConfiguredLoginPro
 }
 
 async fn require_another_enabled_owner(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     excluded: UserId,
 ) -> Result<(), AuthApplyError> {
     let count: i64 = sqlx::query_scalar(
@@ -3492,7 +3390,7 @@ async fn require_another_enabled_owner(
          WHERE users.status = 'enabled' AND user_roles.role = 'owner' AND users.user_id <> ?",
     )
     .bind(excluded.as_uuid().as_bytes().as_slice())
-    .fetch_one(&mut **transaction)
+    .fetch_one(&mut *transaction)
     .await?;
     if count > 0 {
         Ok(())
@@ -3507,7 +3405,7 @@ struct CredentialState {
 }
 
 async fn put_stored_human_credential(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     user_id: UserId,
     credential: NewHumanCredential,
     expected_version: Option<u64>,
@@ -3548,7 +3446,7 @@ async fn put_stored_human_credential(
 }
 
 async fn require_removable_human_credential(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     user: &StoredUser,
     kind: HumanCredentialKind,
     expected_version: u64,
@@ -3586,7 +3484,7 @@ fn credential_removal_preserves_access(
 }
 
 async fn delete_human_credential(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     user_id: UserId,
     kind: HumanCredentialKind,
     expected_version: u64,
@@ -3602,13 +3500,13 @@ async fn delete_human_credential(
     let result = sqlx::query(statement)
         .bind(user_id.as_uuid().as_bytes().as_slice())
         .bind(version_i64(expected_version)?)
-        .execute(&mut **transaction)
+        .execute(&mut *transaction)
         .await?;
     require_one_row(result.rows_affected())
 }
 
 async fn credential_state(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     user_id: UserId,
     provider: HumanLoginProvider,
 ) -> Result<Option<CredentialState>, AuthApplyError> {
@@ -3618,14 +3516,14 @@ async fn credential_state(
                 "SELECT version, created_at_ns FROM user_password_credentials WHERE user_id = ?",
             )
             .bind(user_id.as_uuid().as_bytes().as_slice())
-            .fetch_optional(&mut **transaction)
+            .fetch_optional(&mut *transaction)
             .await?,
             HumanLoginProvider::Nostr => {
                 sqlx::query_as(
                     "SELECT version, created_at_ns FROM user_nostr_credentials WHERE user_id = ?",
                 )
                 .bind(user_id.as_uuid().as_bytes().as_slice())
-                .fetch_optional(&mut **transaction)
+                .fetch_optional(&mut *transaction)
                 .await?
             }
         };
@@ -3640,7 +3538,7 @@ async fn credential_state(
 }
 
 async fn insert_new_credential(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     user_id: UserId,
     credential: NewHumanCredential,
     timestamp: i64,
@@ -3666,7 +3564,7 @@ async fn insert_new_credential(
             .bind(i64::from(policy_version))
             .bind(timestamp)
             .bind(timestamp)
-            .execute(&mut **transaction)
+            .execute(&mut *transaction)
             .await
         }
         NewHumanCredential::Nostr { public_key } => {
@@ -3679,7 +3577,7 @@ async fn insert_new_credential(
             .bind(public_key.as_bytes().as_slice())
             .bind(timestamp)
             .bind(timestamp)
-            .execute(&mut **transaction)
+            .execute(&mut *transaction)
             .await
         }
     };
@@ -3688,7 +3586,7 @@ async fn insert_new_credential(
 }
 
 async fn update_credential(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     user_id: UserId,
     credential: NewHumanCredential,
     expected_version: u64,
@@ -3717,7 +3615,7 @@ async fn update_credential(
             .bind(timestamp)
             .bind(user_id.as_uuid().as_bytes().as_slice())
             .bind(version_i64(expected_version)?)
-            .execute(&mut **transaction)
+            .execute(&mut *transaction)
             .await
             }
             NewHumanCredential::Nostr { public_key } => sqlx::query(
@@ -3729,7 +3627,7 @@ async fn update_credential(
             .bind(timestamp)
             .bind(user_id.as_uuid().as_bytes().as_slice())
             .bind(version_i64(expected_version)?)
-            .execute(&mut **transaction)
+            .execute(&mut *transaction)
             .await,
         };
     let result = map_conflict(result)?;
@@ -3742,7 +3640,7 @@ enum ReplayPrincipal {
 }
 
 async fn insert_replay_event(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     event_id: Nip98EventId,
     principal: ReplayPrincipal,
     accepted_at: OffsetDateTime,
@@ -3766,12 +3664,12 @@ async fn insert_replay_event(
     )
     .bind(command_timestamp(accepted_at)?)
     .bind(MAX_AUTH_CLEANUP_ROWS)
-    .execute(&mut **transaction)
+    .execute(&mut *transaction)
     .await?;
     let live: i64 =
         sqlx::query_scalar("SELECT count(*) FROM nip98_replay_events WHERE expires_at_ns > ?")
             .bind(command_timestamp(accepted_at)?)
-            .fetch_one(&mut **transaction)
+            .fetch_one(&mut *transaction)
             .await?;
     if live >= MAX_LIVE_REPLAY_EVENTS {
         return Err(AuthCommandError::ReplayCapacity.into());
@@ -3791,7 +3689,7 @@ async fn insert_replay_event(
     .bind(agent.map(|value| value.into_uuid().as_bytes().to_vec()))
     .bind(command_timestamp(accepted_at)?)
     .bind(command_timestamp(expires_at)?)
-    .execute(&mut **transaction)
+    .execute(&mut *transaction)
     .await;
     match result {
         Ok(_) => Ok(()),
@@ -3801,7 +3699,7 @@ async fn insert_replay_event(
 }
 
 async fn cleanup_login_challenges(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     now: OffsetDateTime,
 ) -> Result<(), AuthApplyError> {
     sqlx::query(
@@ -3813,13 +3711,13 @@ async fn cleanup_login_challenges(
     )
     .bind(command_timestamp(now)?)
     .bind(MAX_AUTH_CLEANUP_ROWS)
-    .execute(&mut **transaction)
+    .execute(&mut *transaction)
     .await?;
     Ok(())
 }
 
 async fn cleanup_browser_sessions(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     now: OffsetDateTime,
 ) -> Result<(), AuthApplyError> {
     sqlx::query(
@@ -3831,13 +3729,13 @@ async fn cleanup_browser_sessions(
     )
     .bind(command_timestamp(now)?)
     .bind(MAX_AUTH_CLEANUP_ROWS)
-    .execute(&mut **transaction)
+    .execute(&mut *transaction)
     .await?;
     Ok(())
 }
 
 async fn revoke_user_sessions(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     user_id: UserId,
     revoked_at: OffsetDateTime,
 ) -> Result<(), AuthApplyError> {
@@ -3848,13 +3746,13 @@ async fn revoke_user_sessions(
     )
     .bind(command_timestamp(revoked_at)?)
     .bind(user_id.as_uuid().as_bytes().as_slice())
-    .execute(&mut **transaction)
+    .execute(&mut *transaction)
     .await?;
     Ok(())
 }
 
 async fn revoke_user_agents(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     user_id: UserId,
     revoked_at: OffsetDateTime,
 ) -> Result<(), AuthApplyError> {
@@ -3866,13 +3764,13 @@ async fn revoke_user_agents(
     )
     .bind(command_timestamp(revoked_at)?)
     .bind(user_id.as_uuid().as_bytes().as_slice())
-    .execute(&mut **transaction)
+    .execute(&mut *transaction)
     .await?;
     Ok(())
 }
 
 async fn require_scope_subset(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     owner: UserId,
     issuer: UserId,
     requested: &BTreeSet<AdminScope>,
@@ -3892,7 +3790,7 @@ async fn require_scope_subset(
 }
 
 async fn insert_agent_scopes(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     credential_id: AgentCredentialId,
     scopes: &BTreeSet<AdminScope>,
 ) -> Result<(), AuthApplyError> {
@@ -3902,14 +3800,14 @@ async fn insert_agent_scopes(
         )
         .bind(credential_id.as_uuid().as_bytes().as_slice())
         .bind(scope.as_str())
-        .execute(&mut **transaction)
+        .execute(&mut *transaction)
         .await?;
     }
     Ok(())
 }
 
 async fn classify_agent_version(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     credential_id: AgentCredentialId,
     expected_version: u64,
 ) -> Result<AuthCommandError, AuthApplyError> {
@@ -3917,7 +3815,7 @@ async fn classify_agent_version(
         "SELECT version, revoked_at_ns FROM agent_credentials WHERE agent_credential_id = ?",
     )
     .bind(credential_id.as_uuid().as_bytes().as_slice())
-    .fetch_optional(&mut **transaction)
+    .fetch_optional(&mut *transaction)
     .await?;
     match row {
         None => Ok(AuthCommandError::NotFound),
@@ -4027,7 +3925,7 @@ mod tests {
     use super::*;
     use crate::{
         config::{DatabaseBusyTimeout, DatabaseReadPoolSize, DatabaseWriterQueueCapacity},
-        database,
+        database::{self, AuthMutationError, DatabaseStore},
         domain::auth::Argon2idPolicy,
     };
     use sqlx::{ConnectOptions as _, Connection as _, sqlite::SqliteConnectOptions};
@@ -4039,7 +3937,7 @@ mod tests {
     struct Harness {
         _root: tempfile::TempDir,
         path: PathBuf,
-        store: crate::database::store::DatabaseStore,
+        store: DatabaseStore,
         shutdown: CancellationToken,
         writer: JoinHandle<()>,
     }
@@ -4048,8 +3946,7 @@ mod tests {
         async fn start() -> Self {
             let root = tempfile::tempdir().unwrap();
             let path = root.path().join("state/maincopy.db");
-            let database = database::bootstrap(configuration(&path)).await.unwrap();
-            let (store, writer) = database.into_store(32);
+            let (store, writer) = database::open(configuration(&path)).await.unwrap();
             let shutdown = CancellationToken::new();
             let task_shutdown = shutdown.clone();
             let task = tokio::spawn(async move {
@@ -4080,8 +3977,7 @@ mod tests {
             drop(store);
             shutdown.cancel();
             writer.await.unwrap();
-            let database = database::bootstrap(configuration(&path)).await.unwrap();
-            let (store, database_writer) = database.into_store(32);
+            let (store, database_writer) = database::open(configuration(&path)).await.unwrap();
             let shutdown = CancellationToken::new();
             let task_shutdown = shutdown.clone();
             let writer = tokio::spawn(async move {

@@ -1,169 +1,367 @@
-use super::health::DatabaseHealth;
-use crate::metrics::{CheckpointOutcome, DatabaseCondition, DatabaseMetrics, TransactionOutcome};
+//! Sole-writer lifecycle wrapper: ownership lock, Prometheus telemetry,
+//! periodic passive WAL checkpointing, and fail-closed error handling.
+
 use std::{
     fs::File,
     io,
-    time::{Duration, Instant},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::Duration,
 };
 
-use crate::domain::mail::subscriber::{
-    SubscriberCommandError,
-    store::{self as subscriber_store, SubscriberApplyError, SubscriberStore},
-};
-use sqlx::{Connection as _, Sqlite, SqliteConnection, SqlitePool, Transaction};
-use thiserror::Error;
-use time::OffsetDateTime;
+use sole_writer::{WriteError, WriteOutcome, WriterObserver};
 #[cfg(test)]
-use tokio::sync::Barrier;
-use tokio::sync::{mpsc, oneshot};
+use sqlx::SqliteConnection;
+use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
-#[cfg(test)]
-use super::store::{DatabaseAdmissionError, DatabaseMutationError};
-use super::{
-    BootstrappedDatabase,
-    store::{DatabaseCommandError, DatabaseStore, Mutation},
-};
-use crate::domain::auth::store::{
-    AuthApplyError, AuthCommandError, AuthStore, accept_agent_proof,
-    bootstrap_identity as apply_bootstrap_identity, create_browser_session, create_login_challenge,
-    create_user, put_human_credential, record_admin_audit_failure, register_agent_credential,
-    remove_human_credential, replace_agent_scopes, replace_user_roles, revoke_agent_credential,
-    revoke_browser_session, set_user_status,
-};
-use crate::domain::mail::settings::store as mail_settings_store;
-use crate::domain::mail::store::{
-    CampaignApplyError, CampaignCommandError, CampaignStore, approve_campaign, cancel_campaign,
-    claim_campaign, create_campaign, finish_campaign, quarantine_interrupted_campaigns,
-    renew_campaign_claim,
-};
-use crate::domain::profile::store::{
-    ProfileApplyError, ProfileCommandError, ProfileStore, apply_set_tip_recipient,
-    apply_update_profile,
-};
-#[cfg(test)]
-use crate::domain::publication::store::CommandIdempotencyKey;
-use crate::domain::publication::store::{
-    PublicationMutationError, PublicationStore, ReleaseApplyError, ReleaseCommandError,
-    StartupSnapshotMutationError, begin_publish_now, begin_scheduled_activation, block_scheduled,
-    change_release, finish_publication, index_content_catalog, install_startup,
-    schedule_publication,
-};
-use crate::domain::sharing::store::{
-    self as sharing_store, SharingApplyError, SharingCommandError, SharingStore,
-};
-use crate::domain::source::store::{
-    SourceApplyError, SourceStore, advance_sync, apply_catalog, begin_reconfiguration, begin_sync,
-    finish_sync, put_configuration,
-};
+use super::{db::LiveDb, health::queued_write_depth};
+use crate::metrics::{CheckpointOutcome, DatabaseCondition, DatabaseMetrics, TransactionOutcome};
 
-pub(crate) struct DatabaseWriter {
-    metrics: DatabaseMetrics,
-    connection: SqliteConnection,
-    readers: SqlitePool,
-    ownership_lock: File,
-    mutations: mpsc::Receiver<Mutation>,
-    #[cfg(test)]
-    control: Option<WriterTestControl>,
+/// Advisory file lock guarding exclusive single-writer ownership of a database.
+pub(super) struct OwnershipLock(Option<File>);
+
+impl OwnershipLock {
+    pub(super) fn new(file: File) -> Self {
+        Self(Some(file))
+    }
+
+    pub(super) fn unlock(&mut self) -> io::Result<()> {
+        if let Some(file) = self.0.take() {
+            file.unlock()
+        } else {
+            Ok(())
+        }
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn try_clone(&self) -> io::Result<File> {
+        self.0
+            .as_ref()
+            .expect("database ownership lock already released")
+            .try_clone()
+    }
 }
 
-impl BootstrappedDatabase {
-    pub(crate) fn into_store(self, capacity: usize) -> (DatabaseStore, DatabaseWriter) {
-        let Self {
-            _writer: connection,
-            _readers: readers,
-            _ownership_lock: ownership_lock,
+impl Drop for OwnershipLock {
+    fn drop(&mut self) {
+        // A concurrent fork duplicates descriptors before close-on-exec runs.
+        // Unlock explicitly so an inherited descriptor cannot extend ownership.
+        if let Some(file) = self.0.take()
+            && let Err(error) = file.unlock()
+        {
+            tracing::error!(%error, "database ownership unlock failed on drop");
+        }
+    }
+}
+
+/// Coordinates fail-closed writer shutdown on unrecoverable SQLite or
+/// stored-state corruption errors observed inside write closures.
+pub(super) struct FatalState {
+    error: Mutex<Option<DatabaseWriterError>>,
+    signal: CancellationToken,
+    failed_tx: AtomicBool,
+    metrics: DatabaseMetrics,
+}
+
+impl FatalState {
+    pub(super) fn new(metrics: DatabaseMetrics) -> Self {
+        Self {
+            error: Mutex::new(None),
+            signal: CancellationToken::new(),
+            failed_tx: AtomicBool::new(false),
             metrics,
-            wal_path,
-        } = self;
-        let (mutations, receiver) = mpsc::channel(capacity);
-        let health = DatabaseHealth::new(
-            metrics.clone(),
-            readers.clone(),
-            mutations.clone(),
-            wal_path,
-        );
-        metrics.queue_capacity.set(capacity as i64);
-        (
-            DatabaseStore {
-                auth: AuthStore::new(readers.clone(), mutations.clone()),
-                profiles: ProfileStore::new(readers.clone(), mutations.clone()),
-                publications: PublicationStore::new(readers.clone(), mutations.clone()),
-                source: SourceStore::new(readers.clone(), mutations.clone()),
-                mail: CampaignStore::new(readers.clone(), mutations.clone()),
-                subscribers: SubscriberStore::new(readers.clone(), mutations.clone()),
-                sharing: SharingStore::new(readers.clone(), mutations),
-                health,
-            },
-            DatabaseWriter {
-                metrics,
-                connection,
-                readers,
-                ownership_lock,
-                mutations: receiver,
-                #[cfg(test)]
-                control: None,
-            },
-        )
+        }
     }
 
-    #[cfg(test)]
-    fn into_store_with_control(
-        self,
-        capacity: usize,
-        control: WriterTestControl,
-    ) -> (DatabaseStore, DatabaseWriter) {
-        let (store, mut writer) = self.into_store(capacity);
-        writer.control = Some(control);
-        (store, writer)
+    pub(super) fn record(&self, error: DatabaseWriterError) {
+        self.failed_tx.store(true, Ordering::Release);
+        let mut slot = self
+            .error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.is_none() {
+            self.metrics.set_condition(error.condition());
+            *slot = Some(error);
+        }
+        drop(slot);
+        self.signal.cancel();
     }
+
+    pub(super) fn is_triggered(&self) -> bool {
+        self.signal.is_cancelled()
+    }
+
+    async fn triggered(&self) {
+        self.signal.cancelled().await;
+    }
+
+    fn take(&self) -> Option<DatabaseWriterError> {
+        self.error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
+    fn take_failed_tx(&self) -> bool {
+        self.failed_tx.swap(false, Ordering::AcqRel)
+    }
+}
+
+/// Bridges `sole_writer::WriterObserver` callbacks into Maincopy's Prometheus metrics.
+pub(super) struct MetricsObserver {
+    metrics: DatabaseMetrics,
+    active_writes: Arc<AtomicUsize>,
+    fatal: Arc<FatalState>,
+    closed: Arc<AtomicBool>,
+    suppress_tx_metrics: Arc<AtomicBool>,
+}
+
+impl MetricsObserver {
+    pub(super) fn new(
+        metrics: DatabaseMetrics,
+        active_writes: Arc<AtomicUsize>,
+        fatal: Arc<FatalState>,
+        closed: Arc<AtomicBool>,
+        suppress_tx_metrics: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            metrics,
+            active_writes,
+            fatal,
+            closed,
+            suppress_tx_metrics,
+        }
+    }
+}
+
+impl WriterObserver for MetricsObserver {
+    fn on_admitted(&self) {
+        let active = self.active_writes.fetch_add(1, Ordering::AcqRel) + 1;
+        self.metrics
+            .queue_depth
+            .set(queued_write_depth(active) as i64);
+    }
+
+    fn on_active_done(&self) {
+        let previous = self.active_writes.fetch_sub(1, Ordering::AcqRel);
+        let active = previous.saturating_sub(1);
+        self.metrics
+            .queue_depth
+            .set(queued_write_depth(active) as i64);
+    }
+
+    fn on_outcome(&self, outcome: WriteOutcome) {
+        if self.suppress_tx_metrics.load(Ordering::Acquire) {
+            return;
+        }
+        match outcome {
+            WriteOutcome::Committed => {
+                self.metrics
+                    .observe_transaction_outcome(TransactionOutcome::Committed);
+                #[cfg(test)]
+                abort_after_commit_for_test();
+            }
+            WriteOutcome::RolledBack => {
+                if self.fatal.take_failed_tx() {
+                    self.metrics
+                        .observe_transaction_outcome(TransactionOutcome::Failed);
+                } else if !self.fatal.is_triggered() {
+                    self.metrics
+                        .observe_transaction_outcome(TransactionOutcome::Rejected);
+                }
+            }
+            WriteOutcome::Failed => {
+                self.closed.store(true, Ordering::Release);
+                self.metrics
+                    .observe_transaction_outcome(TransactionOutcome::Failed);
+            }
+            WriteOutcome::Rejected | WriteOutcome::ReplyLost => {}
+        }
+    }
+
+    fn on_duration(&self, elapsed: Duration) {
+        if self.suppress_tx_metrics.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        self.metrics.observe_transaction_duration(elapsed);
+    }
+}
+
+struct CloseOnDrop(Arc<AtomicBool>);
+
+impl CloseOnDrop {
+    fn mark_closed(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+impl Drop for CloseOnDrop {
+    fn drop(&mut self) {
+        self.mark_closed();
+    }
+}
+
+/// Supervises the `sole_writer::Writer` task, periodic passive WAL checkpoints,
+/// and exclusive file-lock ownership.
+pub(crate) struct DatabaseWriter {
+    // Mark closed before stopping the SQLite task, and stop the SQLite task
+    // before unlocking the file if the writer is dropped without calling `run`.
+    closed: CloseOnDrop,
+    writer: sole_writer::Writer,
+    db: Weak<LiveDb>,
+    ownership_lock: OwnershipLock,
+    metrics: DatabaseMetrics,
+    fatal: Arc<FatalState>,
+    suppress_tx_metrics: Arc<AtomicBool>,
 }
 
 impl DatabaseWriter {
-    pub(crate) async fn run(
-        mut self,
-        shutdown: CancellationToken,
-    ) -> Result<(), DatabaseWriterError> {
-        self.metrics.writer_up.set(1);
-        let processing = self.process_until_shutdown(shutdown).await;
-        self.metrics.writer_up.set(0);
-        self.mutations.close();
-
-        let Self {
-            metrics,
-            connection,
-            readers,
+    pub(super) fn new(
+        writer: sole_writer::Writer,
+        db: Weak<LiveDb>,
+        ownership_lock: OwnershipLock,
+        metrics: DatabaseMetrics,
+        fatal: Arc<FatalState>,
+        closed: Arc<AtomicBool>,
+        suppress_tx_metrics: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            closed: CloseOnDrop(closed),
+            writer,
+            db,
             ownership_lock,
-            mutations: _,
-            #[cfg(test)]
-                control: _,
+            metrics,
+            fatal,
+            suppress_tx_metrics,
+        }
+    }
+
+    pub(crate) async fn run(self, shutdown: CancellationToken) -> Result<(), DatabaseWriterError> {
+        let Self {
+            closed,
+            writer,
+            db,
+            mut ownership_lock,
+            metrics,
+            fatal,
+            suppress_tx_metrics,
         } = self;
-        readers.close().await;
-        let close = connection.close().await;
+
+        metrics.writer_up.set(1);
+        let internal_shutdown = CancellationToken::new();
+        let writer_future = writer.run(internal_shutdown.clone());
+        tokio::pin!(writer_future);
+
+        let mut checkpoint = tokio::time::interval_at(
+            tokio::time::Instant::now() + Duration::from_secs(30),
+            Duration::from_secs(30),
+        );
+        checkpoint.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        let mut stop_reason: Option<Result<(), DatabaseWriterError>> = None;
+        let writer_result = loop {
+            tokio::select! {
+                biased;
+                () = shutdown.cancelled() => {
+                    stop_reason = Some(Ok(()));
+                    closed.mark_closed();
+                    internal_shutdown.cancel();
+                    break (&mut writer_future).await;
+                }
+                () = fatal.triggered() => {
+                    stop_reason = Some(Err(fatal
+                        .take()
+                        .unwrap_or(DatabaseWriterError::MutationChannelClosed)));
+                    closed.mark_closed();
+                    internal_shutdown.cancel();
+                    break (&mut writer_future).await;
+                }
+                result = &mut writer_future => {
+                    closed.mark_closed();
+                    break result;
+                }
+                _ = checkpoint.tick() => {
+                    let checkpoint_future =
+                        checkpoint_database(&db, &metrics, &suppress_tx_metrics);
+                    tokio::select! {
+                        biased;
+                        () = shutdown.cancelled() => {
+                            stop_reason = Some(Ok(()));
+                            closed.mark_closed();
+                            internal_shutdown.cancel();
+                            break (&mut writer_future).await;
+                        }
+                        () = fatal.triggered() => {
+                            stop_reason = Some(Err(fatal
+                                .take()
+                                .unwrap_or(DatabaseWriterError::MutationChannelClosed)));
+                            closed.mark_closed();
+                            internal_shutdown.cancel();
+                            break (&mut writer_future).await;
+                        }
+                        result = &mut writer_future => {
+                            closed.mark_closed();
+                            break result;
+                        }
+                        outcome = checkpoint_future => {
+                            if let Err(error) = outcome {
+                                stop_reason = Some(Err(error));
+                                closed.mark_closed();
+                                internal_shutdown.cancel();
+                                break (&mut writer_future).await;
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        closed.mark_closed();
+        drop(closed);
+        metrics.writer_up.set(0);
+
         // `fork` briefly duplicates every descriptor before `exec` applies
         // close-on-exec. Unlock explicitly so such a child cannot extend
         // ownership beyond the supervised writer's completed shutdown.
         let unlock = ownership_lock.unlock();
         drop(ownership_lock);
 
-        let result = match (processing, close, unlock) {
-            (Err(error), close, unlock) => {
-                if let Err(source) = close {
-                    tracing::error!(error = %source, "database writer close failed after task failure");
+        let writer_result = writer_result.map_err(|error| match error.downcast::<sqlx::Error>() {
+            Ok(source) => DatabaseWriterError::Close { source },
+            Err(error) => map_sole_writer_message(error.to_string()),
+        });
+
+        let processing = match (stop_reason, writer_result) {
+            (Some(Err(error)), Err(source)) => {
+                tracing::error!(error = %source, "database writer task failed during error shutdown");
+                Err(error)
+            }
+            (Some(Err(error)), Ok(())) => Err(error),
+            (Some(Ok(())), Ok(())) => {
+                if let Some(error) = fatal.take() {
+                    Err(error)
+                } else {
+                    Ok(())
                 }
+            }
+            (Some(Ok(())), Err(error)) | (None, Err(error)) => Err(error),
+            (None, Ok(())) => Err(fatal
+                .take()
+                .unwrap_or(DatabaseWriterError::MutationChannelClosed)),
+        };
+
+        let result = match (processing, unlock) {
+            (Err(error), unlock) => {
                 if let Err(source) = unlock {
                     tracing::error!(error = %source, "database ownership unlock failed after task failure");
                 }
                 Err(error)
             }
-            (Ok(()), Err(source), unlock) => {
-                if let Err(unlock_source) = unlock {
-                    tracing::error!(error = %unlock_source, "database ownership unlock failed after connection close failure");
-                }
-                Err(DatabaseWriterError::Close { source })
-            }
-            (Ok(()), Ok(()), Err(source)) => Err(DatabaseWriterError::Unlock { source }),
-            (Ok(()), Ok(()), Ok(())) => Ok(()),
+            (Ok(()), Err(source)) => Err(DatabaseWriterError::Unlock { source }),
+            (Ok(()), Ok(())) => Ok(()),
         };
         metrics.set_condition(match &result {
             Ok(()) => DatabaseCondition::Stopped,
@@ -172,116 +370,140 @@ impl DatabaseWriter {
         result
     }
 
-    async fn process_until_shutdown(
-        &mut self,
-        shutdown: CancellationToken,
-    ) -> Result<(), DatabaseWriterError> {
-        let mut checkpoint = tokio::time::interval_at(
-            tokio::time::Instant::now() + Duration::from_secs(30),
-            Duration::from_secs(30),
-        );
-        checkpoint.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            let mutation = tokio::select! {
-                biased;
-                () = shutdown.cancelled() => {
-                    self.mutations.close();
-                    break;
-                }
-                _ = checkpoint.tick() => {
-                    self.checkpoint().await?;
-                    continue;
-                }
-                mutation = self.mutations.recv() => {
-                    mutation.ok_or(DatabaseWriterError::MutationChannelClosed)?
-                }
-            };
-            self.execute(mutation).await?;
-        }
-
-        while let Some(mutation) = self.mutations.recv().await {
-            self.execute(mutation).await?;
-        }
-        Ok(())
+    #[cfg(test)]
+    pub(crate) async fn close(self) -> Result<(), DatabaseWriterError> {
+        let shutdown = CancellationToken::new();
+        shutdown.cancel();
+        self.run(shutdown).await
     }
 
-    async fn checkpoint(&mut self) -> Result<(), DatabaseWriterError> {
-        let result = sqlx::query_as::<_, (i64, i64, i64)>("PRAGMA wal_checkpoint(PASSIVE)")
-            .fetch_one(&mut self.connection)
-            .await;
-        let report = result
-            .map_err(|source| DatabaseWriterError::Checkpoint { source })
-            .and_then(CheckpointReport::try_from);
-        match report {
-            Ok(report) => {
-                self.metrics.wal_frames.set(report.frames);
-                self.metrics.checkpointed_frames.set(report.copied);
-                self.metrics.observe_checkpoint(report.outcome);
-                Ok(())
-            }
-            Err(error) => {
-                self.metrics.observe_checkpoint(CheckpointOutcome::Failed);
-                Err(error)
-            }
-        }
+    #[cfg(test)]
+    async fn checkpoint(&self) -> Result<(), DatabaseWriterError> {
+        checkpoint_database(&self.db, &self.metrics, &self.suppress_tx_metrics).await
     }
 
-    async fn execute(&mut self, mutation: Mutation) -> Result<(), DatabaseWriterError> {
-        let started = Instant::now();
-        let result = self.execute_transaction(mutation).await;
-        self.metrics.observe_transaction(
-            started.elapsed(),
-            match &result {
-                Ok(outcome) => *outcome,
-                Err(_) => TransactionOutcome::Failed,
-            },
-        );
-        result.map(|_| ())
+    #[cfg(all(test, unix))]
+    fn clone_ownership_lock(&self) -> io::Result<File> {
+        self.ownership_lock.try_clone()
     }
+}
 
-    async fn execute_transaction(
-        &mut self,
-        mutation: Mutation,
-    ) -> Result<TransactionOutcome, DatabaseWriterError> {
-        #[cfg(test)]
-        if let Some(control) = self.control.take() {
-            control.dequeued.wait().await;
-            control.release.wait().await;
-        }
-        let mut transaction = self
-            .connection
-            .begin()
-            .await
-            .map_err(|source| DatabaseWriterError::Begin { source })?;
-        let applied = match apply_mutation(&mut transaction, mutation).await {
-            Ok(applied) => applied,
-            Err(failed) => {
-                transaction
-                    .rollback()
+enum CheckpointWriteError {
+    Sqlx(sqlx::Error),
+    Write(WriteError),
+}
+
+impl From<WriteError> for CheckpointWriteError {
+    fn from(error: WriteError) -> Self {
+        Self::Write(error)
+    }
+}
+
+async fn checkpoint_database(
+    db: &Weak<LiveDb>,
+    metrics: &DatabaseMetrics,
+    suppress_tx_metrics: &Arc<AtomicBool>,
+) -> Result<(), DatabaseWriterError> {
+    let Some(live) = db.upgrade() else {
+        return Ok(());
+    };
+    if live.is_closed() {
+        return Ok(());
+    }
+    let live_for_write = Arc::clone(&live);
+    let suppress = Arc::clone(suppress_tx_metrics);
+    let result: Result<(i64, i64, i64), CheckpointWriteError> = live
+        .db
+        .write(move |conn, _now| {
+            Box::pin(async move {
+                // `sole-writer` runs one command at a time and calls `on_outcome`
+                // followed by `on_duration`, which clears this flag before the
+                // next command executes.
+                suppress.store(true, Ordering::Release);
+                if live_for_write.is_closed() {
+                    return Err(CheckpointWriteError::Write(WriteError::Unavailable));
+                }
+                sqlx::query_as::<_, (i64, i64, i64)>("PRAGMA wal_checkpoint(PASSIVE)")
+                    .fetch_one(conn)
                     .await
-                    .map_err(|source| DatabaseWriterError::Rollback { source })?;
-                failed.finish()?;
-                return Ok(TransactionOutcome::Rejected);
+                    .map_err(CheckpointWriteError::Sqlx)
+            })
+        })
+        .await;
+    match result {
+        Ok(row) => record_checkpoint_result(Ok(row), metrics),
+        Err(CheckpointWriteError::Sqlx(source)) => record_checkpoint_result(Err(source), metrics),
+        Err(CheckpointWriteError::Write(WriteError::Unavailable)) => {
+            if !live.is_closed() {
+                metrics.observe_checkpoint(CheckpointOutcome::Busy);
             }
-        };
-
-        #[cfg(test)]
-        if applied.is_crash_test_candidate() {
-            abort_at(WriterCrashPoint::AfterApplyBeforeCommit);
+            Ok(())
         }
-
-        if let Err(source) = transaction.commit().await {
-            applied.send_outcome_unknown();
-            return Err(DatabaseWriterError::Commit { source });
+        Err(CheckpointWriteError::Write(WriteError::OutcomeUnknown)) => {
+            metrics.observe_checkpoint(CheckpointOutcome::Busy);
+            Ok(())
         }
-
-        #[cfg(test)]
-        if applied.is_crash_test_candidate() {
-            abort_at(WriterCrashPoint::AfterCommitBeforeReply);
+        Err(CheckpointWriteError::Write(WriteError::Database(source))) => {
+            record_checkpoint_result(Err(source), metrics)
         }
+        Err(CheckpointWriteError::Write(WriteError::Invariant(message))) => {
+            metrics.observe_checkpoint(CheckpointOutcome::Failed);
+            Err(DatabaseWriterError::Checkpoint {
+                source: sqlx::Error::Protocol(message.to_owned()),
+            })
+        }
+    }
+}
 
-        applied.send_success();
-        Ok(TransactionOutcome::Committed)
+#[cfg(test)]
+async fn checkpoint_connection(
+    connection: &mut SqliteConnection,
+    metrics: &DatabaseMetrics,
+) -> Result<(), DatabaseWriterError> {
+    let result = sqlx::query_as::<_, (i64, i64, i64)>("PRAGMA wal_checkpoint(PASSIVE)")
+        .fetch_one(connection)
+        .await;
+    record_checkpoint_result(result, metrics)
+}
+
+fn record_checkpoint_result(
+    result: Result<(i64, i64, i64), sqlx::Error>,
+    metrics: &DatabaseMetrics,
+) -> Result<(), DatabaseWriterError> {
+    let report = result
+        .map_err(|source| DatabaseWriterError::Checkpoint { source })
+        .and_then(CheckpointReport::try_from);
+    match report {
+        Ok(report) => {
+            metrics.wal_frames.set(report.frames);
+            metrics.checkpointed_frames.set(report.copied);
+            metrics.observe_checkpoint(report.outcome);
+            Ok(())
+        }
+        Err(error) => {
+            metrics.observe_checkpoint(CheckpointOutcome::Failed);
+            Err(error)
+        }
+    }
+}
+
+fn map_sole_writer_message(message: String) -> DatabaseWriterError {
+    if message.starts_with("begin a write transaction:") {
+        DatabaseWriterError::Begin {
+            source: sqlx::Error::Protocol(message),
+        }
+    } else if message.starts_with("commit a write transaction:") {
+        DatabaseWriterError::Commit {
+            source: sqlx::Error::Protocol(message),
+        }
+    } else if message.starts_with("roll back a write transaction:") {
+        DatabaseWriterError::Rollback {
+            source: sqlx::Error::Protocol(message),
+        }
+    } else {
+        DatabaseWriterError::Close {
+            source: sqlx::Error::Protocol(message),
+        }
     }
 }
 
@@ -314,772 +536,6 @@ impl TryFrom<(i64, i64, i64)> for CheckpointReport {
     }
 }
 
-struct AppliedMutation {
-    respond: Box<dyn FnOnce(bool) + Send>,
-    #[cfg(test)]
-    crash_test_candidate: bool,
-}
-
-enum FailedMutation {
-    Command(Box<dyn FnOnce() + Send>),
-    Operation(sqlx::Error),
-    Corrupt(&'static str),
-}
-
-enum ApplyError {
-    Command(DatabaseCommandError),
-    Operation(sqlx::Error),
-    Corrupt(&'static str),
-}
-
-async fn apply_mutation(
-    transaction: &mut Transaction<'_, Sqlite>,
-    mutation: Mutation,
-) -> Result<AppliedMutation, FailedMutation> {
-    match mutation {
-        Mutation::UpdateMailSettings {
-            command,
-            respond_to,
-        } => subscriber_response(
-            respond_to,
-            mail_settings_store::update(transaction, command, OffsetDateTime::now_utc()).await,
-        ),
-        Mutation::BeginMailFeedbackPoll {
-            binding,
-            run_id,
-            respond_to,
-        } => subscriber_response(
-            respond_to,
-            subscriber_store::begin_feedback_poll(
-                transaction,
-                binding,
-                run_id,
-                OffsetDateTime::now_utc().unix_timestamp(),
-            )
-            .await,
-        ),
-        Mutation::CompleteMailFeedbackPoll {
-            binding,
-            run_id,
-            poll_id,
-            respond_to,
-        } => subscriber_response(
-            respond_to,
-            subscriber_store::complete_feedback_poll(transaction, binding, run_id, poll_id).await,
-        ),
-        Mutation::DeferMailFeedbackPoll {
-            binding,
-            run_id,
-            poll_id,
-            respond_to,
-        } => subscriber_response(
-            respond_to,
-            subscriber_store::defer_feedback_poll(transaction, binding, run_id, poll_id).await,
-        ),
-        Mutation::ResetMailSubscriberConsent {
-            command,
-            respond_to,
-        } => subscriber_response(
-            respond_to,
-            subscriber_store::reset_consent(transaction, command, OffsetDateTime::now_utc()).await,
-        ),
-        Mutation::BeginMailFeedbackRun {
-            command,
-            respond_to,
-        } => subscriber_response(
-            respond_to,
-            subscriber_store::begin_feedback_run(
-                transaction,
-                command,
-                OffsetDateTime::now_utc().unix_timestamp(),
-            )
-            .await,
-        ),
-        Mutation::RecordMailFeedbackObservation {
-            command,
-            respond_to,
-        } => subscriber_response(
-            respond_to,
-            subscriber_store::record_feedback_observation(
-                transaction,
-                command,
-                OffsetDateTime::now_utc().unix_timestamp(),
-            )
-            .await,
-        ),
-        Mutation::FinishMailFeedbackRun {
-            configuration_binding,
-            run_id,
-            respond_to,
-        } => subscriber_response(
-            respond_to,
-            subscriber_store::finish_feedback_run(transaction, configuration_binding, run_id).await,
-        ),
-        Mutation::InitializeMailControls {
-            binding,
-            respond_to,
-        } => subscriber_response(
-            respond_to,
-            subscriber_store::initialize_controls(transaction, binding).await,
-        ),
-        Mutation::PauseMailSubscribers { respond_to } => {
-            subscriber_response(respond_to, subscriber_store::pause(transaction).await)
-        }
-        Mutation::SetSubscriberPolicy { policy, respond_to } => subscriber_response(
-            respond_to,
-            subscriber_store::set_policy(
-                transaction,
-                policy,
-                OffsetDateTime::now_utc().unix_timestamp(),
-            )
-            .await,
-        ),
-        Mutation::RecordMailFeedbackHealth {
-            binding,
-            health,
-            respond_to,
-        } => subscriber_response(
-            respond_to,
-            subscriber_store::record_feedback_health(
-                transaction,
-                binding,
-                health,
-                OffsetDateTime::now_utc().unix_timestamp(),
-            )
-            .await,
-        ),
-        Mutation::RecordMailFeedbackIntegrityFailure {
-            binding,
-            respond_to,
-        } => subscriber_response(
-            respond_to,
-            subscriber_store::record_feedback_integrity_failure(transaction, binding).await,
-        ),
-        Mutation::RequestMailEnrollment {
-            command,
-            respond_to,
-        } => subscriber_response(
-            respond_to,
-            subscriber_store::request_enrollment(
-                transaction,
-                command,
-                OffsetDateTime::now_utc().unix_timestamp(),
-            )
-            .await,
-        ),
-        Mutation::ConfirmMailEnrollment {
-            command,
-            respond_to,
-        } => subscriber_response(
-            respond_to,
-            subscriber_store::confirm(
-                transaction,
-                command,
-                OffsetDateTime::now_utc().unix_timestamp(),
-            )
-            .await,
-        ),
-        Mutation::RemoveMailEnrollment {
-            command,
-            respond_to,
-        } => subscriber_response(
-            respond_to,
-            subscriber_store::remove(
-                transaction,
-                command,
-                OffsetDateTime::now_utc().unix_timestamp(),
-            )
-            .await,
-        ),
-        Mutation::ClaimMailConfirmation {
-            command,
-            respond_to,
-        } => subscriber_response(
-            respond_to,
-            subscriber_store::claim_confirmation(
-                transaction,
-                command,
-                OffsetDateTime::now_utc().unix_timestamp(),
-            )
-            .await,
-        ),
-        Mutation::AdmitMailRecipient {
-            command,
-            respond_to,
-        } => subscriber_response(
-            respond_to,
-            subscriber_store::admit_campaign_recipient(
-                transaction,
-                command,
-                OffsetDateTime::now_utc(),
-            )
-            .await,
-        ),
-        Mutation::FinishMailAttempt {
-            command,
-            respond_to,
-        } => subscriber_response(
-            respond_to,
-            subscriber_store::finish_attempt(
-                transaction,
-                command,
-                OffsetDateTime::now_utc().unix_timestamp(),
-            )
-            .await,
-        ),
-        Mutation::ApplyMailFeedback {
-            command,
-            respond_to,
-        } => subscriber_response(
-            respond_to,
-            subscriber_store::apply_feedback(
-                transaction,
-                command,
-                OffsetDateTime::now_utc().unix_timestamp(),
-            )
-            .await,
-        ),
-        Mutation::QuarantineMailAttempts { respond_to } => subscriber_response(
-            respond_to,
-            subscriber_store::quarantine_interrupted(
-                transaction,
-                OffsetDateTime::now_utc().unix_timestamp(),
-            )
-            .await,
-        ),
-        Mutation::CleanupMailSubscribers { respond_to } => subscriber_response(
-            respond_to,
-            subscriber_store::cleanup(transaction, OffsetDateTime::now_utc().unix_timestamp())
-                .await,
-        ),
-        Mutation::CreateMailCampaign {
-            command,
-            respond_to,
-        } => campaign_response(
-            respond_to,
-            create_campaign(transaction, command, OffsetDateTime::now_utc()).await,
-        ),
-        Mutation::ApproveMailCampaign {
-            command,
-            respond_to,
-        } => campaign_response(
-            respond_to,
-            approve_campaign(transaction, command, OffsetDateTime::now_utc()).await,
-        ),
-        Mutation::CancelMailCampaign {
-            command,
-            respond_to,
-        } => campaign_response(
-            respond_to,
-            cancel_campaign(transaction, command, OffsetDateTime::now_utc()).await,
-        ),
-        Mutation::ClaimMailCampaign {
-            command,
-            respond_to,
-        } => campaign_response(respond_to, claim_campaign(transaction, command).await),
-        Mutation::FinishMailCampaign {
-            command,
-            respond_to,
-        } => campaign_response(respond_to, finish_campaign(transaction, command).await),
-        Mutation::RenewMailCampaignClaim {
-            command,
-            respond_to,
-        } => campaign_response(
-            respond_to,
-            renew_campaign_claim(transaction, command, OffsetDateTime::now_utc()).await,
-        ),
-        Mutation::QuarantineInterruptedMail { now, respond_to } => campaign_response(
-            respond_to,
-            quarantine_interrupted_campaigns(transaction, now).await,
-        ),
-        Mutation::RecordAdminAuditFailure {
-            command,
-            respond_to,
-        } => auth_response(
-            respond_to,
-            record_admin_audit_failure(transaction, command).await,
-        ),
-        Mutation::BootstrapIdentity {
-            command,
-            respond_to,
-        } => auth_response(
-            respond_to,
-            apply_bootstrap_identity(transaction, command).await,
-        ),
-        Mutation::CreateUser {
-            command,
-            respond_to,
-        } => auth_response(respond_to, create_user(transaction, command).await),
-        Mutation::SetUserStatus {
-            command,
-            respond_to,
-        } => auth_response(respond_to, set_user_status(transaction, command).await),
-        Mutation::ReplaceUserRoles {
-            command,
-            respond_to,
-        } => auth_response(respond_to, replace_user_roles(transaction, command).await),
-        Mutation::PutHumanCredential {
-            command,
-            respond_to,
-        } => auth_response(respond_to, put_human_credential(transaction, command).await),
-        Mutation::RemoveHumanCredential {
-            command,
-            respond_to,
-        } => auth_response(
-            respond_to,
-            remove_human_credential(transaction, command).await,
-        ),
-        Mutation::CreateLoginChallenge {
-            command,
-            respond_to,
-        } => auth_response(
-            respond_to,
-            create_login_challenge(transaction, command).await,
-        ),
-        Mutation::CreateBrowserSession {
-            command,
-            respond_to,
-        } => auth_response(
-            respond_to,
-            create_browser_session(transaction, command).await,
-        ),
-        Mutation::RevokeBrowserSession {
-            command,
-            respond_to,
-        } => auth_response(
-            respond_to,
-            revoke_browser_session(transaction, command).await,
-        ),
-        Mutation::RegisterAgentCredential {
-            command,
-            respond_to,
-        } => auth_response(
-            respond_to,
-            register_agent_credential(transaction, command).await,
-        ),
-        Mutation::ReplaceAgentScopes {
-            command,
-            respond_to,
-        } => auth_response(respond_to, replace_agent_scopes(transaction, command).await),
-        Mutation::RevokeAgentCredential {
-            command,
-            respond_to,
-        } => auth_response(
-            respond_to,
-            revoke_agent_credential(transaction, command).await,
-        ),
-        Mutation::AcceptAgentProof {
-            command,
-            respond_to,
-        } => auth_response(respond_to, accept_agent_proof(transaction, command).await),
-        Mutation::UpdateProfile {
-            command,
-            respond_to,
-        } => profile_response(respond_to, apply_update_profile(transaction, command).await),
-        Mutation::SetTipRecipient {
-            command,
-            respond_to,
-        } => profile_response(
-            respond_to,
-            apply_set_tip_recipient(transaction, command).await,
-        ),
-        Mutation::InstallStartupSnapshot {
-            command,
-            respond_to,
-        } => database_response(
-            respond_to,
-            install_startup(transaction, command)
-                .await
-                .map_err(ApplyError::startup),
-            false,
-        ),
-        Mutation::IndexContentCatalog {
-            command,
-            respond_to,
-        } => database_response(
-            respond_to,
-            index_content_catalog(transaction, command)
-                .await
-                .map_err(ApplyError::startup),
-            false,
-        ),
-        Mutation::BeginPublishNow {
-            command,
-            respond_to,
-        } => database_response(
-            respond_to,
-            begin_publish_now(transaction, command)
-                .await
-                .map_err(ApplyError::publication),
-            true,
-        ),
-        Mutation::BlockScheduled {
-            command,
-            respond_to,
-        } => database_response(
-            respond_to,
-            block_scheduled(transaction, command)
-                .await
-                .map_err(ApplyError::publication),
-            false,
-        ),
-        Mutation::ChangeRelease {
-            command,
-            respond_to,
-        } => release_response(respond_to, change_release(transaction, command).await),
-        Mutation::SchedulePublication {
-            command,
-            respond_to,
-        } => database_response(
-            respond_to,
-            schedule_publication(transaction, command)
-                .await
-                .map_err(ApplyError::publication),
-            false,
-        ),
-        Mutation::BeginScheduledActivation {
-            command,
-            respond_to,
-        } => database_response(
-            respond_to,
-            begin_scheduled_activation(transaction, command)
-                .await
-                .map_err(ApplyError::publication),
-            false,
-        ),
-        Mutation::FinishPublication {
-            command,
-            respond_to,
-        } => database_response(
-            respond_to,
-            finish_publication(transaction, command)
-                .await
-                .map_err(ApplyError::publication),
-            false,
-        ),
-        Mutation::PutSourceConfiguration {
-            command,
-            respond_to,
-        } => database_response(
-            respond_to,
-            put_configuration(transaction, command)
-                .await
-                .map_err(ApplyError::source),
-            true,
-        ),
-        Mutation::BeginSourceReconfiguration {
-            command,
-            respond_to,
-        } => database_response(
-            respond_to,
-            begin_reconfiguration(transaction, command)
-                .await
-                .map_err(ApplyError::source),
-            true,
-        ),
-        Mutation::BeginSourceSync {
-            command,
-            respond_to,
-        } => database_response(
-            respond_to,
-            begin_sync(transaction, command)
-                .await
-                .map_err(ApplyError::source),
-            true,
-        ),
-        Mutation::AdvanceSourceSync {
-            command,
-            respond_to,
-        } => database_response(
-            respond_to,
-            advance_sync(transaction, command)
-                .await
-                .map_err(ApplyError::source),
-            false,
-        ),
-        Mutation::ApplyManagedSourceCatalog {
-            command,
-            respond_to,
-        } => database_response(
-            respond_to,
-            apply_catalog(transaction, command)
-                .await
-                .map_err(ApplyError::source),
-            true,
-        ),
-        Mutation::FinishSourceSync {
-            command,
-            respond_to,
-        } => database_response(
-            respond_to,
-            finish_sync(transaction, command)
-                .await
-                .map_err(ApplyError::source),
-            true,
-        ),
-        Mutation::UpdateSharingSubstack {
-            command,
-            respond_to,
-        } => sharing_response(
-            respond_to,
-            sharing_store::update_substack(transaction, command, OffsetDateTime::now_utc()).await,
-        ),
-        Mutation::ShareTeaser {
-            command,
-            respond_to,
-        } => sharing_response(
-            respond_to,
-            sharing_store::share(transaction, command, OffsetDateTime::now_utc()).await,
-        ),
-        Mutation::ClaimSharingDelivery {
-            command,
-            respond_to,
-        } => sharing_response(
-            respond_to,
-            sharing_store::claim(transaction, command, OffsetDateTime::now_utc()).await,
-        ),
-        Mutation::FinishSharingDelivery {
-            command,
-            respond_to,
-        } => sharing_response(
-            respond_to,
-            sharing_store::finish(transaction, command, OffsetDateTime::now_utc()).await,
-        ),
-        Mutation::FailInterruptedSharing { respond_to } => sharing_response(
-            respond_to,
-            sharing_store::fail_interrupted(transaction, OffsetDateTime::now_utc()).await,
-        ),
-    }
-}
-
-impl AppliedMutation {
-    fn new<Output, CommandError>(
-        respond_to: oneshot::Sender<Result<Output, CommandError>>,
-        output: Output,
-        outcome_unknown: CommandError,
-        _crash_test_candidate: bool,
-    ) -> Self
-    where
-        Output: Send + 'static,
-        CommandError: Send + 'static,
-    {
-        Self {
-            respond: Box::new(move |committed| {
-                let result = if committed {
-                    Ok(output)
-                } else {
-                    Err(outcome_unknown)
-                };
-                let _ = respond_to.send(result);
-            }),
-            #[cfg(test)]
-            crash_test_candidate: _crash_test_candidate,
-        }
-    }
-
-    fn send_success(self) {
-        (self.respond)(true);
-    }
-
-    fn send_outcome_unknown(self) {
-        (self.respond)(false);
-    }
-
-    #[cfg(test)]
-    const fn is_crash_test_candidate(&self) -> bool {
-        self.crash_test_candidate
-    }
-}
-
-fn subscriber_response<Output: Send + 'static>(
-    respond_to: oneshot::Sender<Result<Output, SubscriberCommandError>>,
-    result: Result<Output, SubscriberApplyError>,
-) -> Result<AppliedMutation, FailedMutation> {
-    match result {
-        Ok(output) => Ok(AppliedMutation::new(
-            respond_to,
-            output,
-            SubscriberCommandError::OutcomeUnknown,
-            true,
-        )),
-        Err(SubscriberApplyError::Command(error)) => Err(command_failure(respond_to, error)),
-        Err(SubscriberApplyError::Operation(error)) => Err(FailedMutation::Operation(error)),
-        Err(SubscriberApplyError::CorruptStoredState) => {
-            Err(FailedMutation::Corrupt("mail subscriber"))
-        }
-    }
-}
-
-fn sharing_response<Output: Send + 'static>(
-    respond_to: oneshot::Sender<Result<Output, SharingCommandError>>,
-    result: Result<Output, SharingApplyError>,
-) -> Result<AppliedMutation, FailedMutation> {
-    match result {
-        Ok(output) => Ok(AppliedMutation::new(
-            respond_to,
-            output,
-            SharingCommandError::OutcomeUnknown,
-            true,
-        )),
-        Err(SharingApplyError::Command(error)) => Err(command_failure(respond_to, error)),
-        Err(SharingApplyError::Operation(error)) => Err(FailedMutation::Operation(error)),
-        Err(SharingApplyError::CorruptStoredState) => {
-            Err(FailedMutation::Corrupt("article sharing"))
-        }
-    }
-}
-
-fn campaign_response<Output: Send + 'static>(
-    respond_to: oneshot::Sender<Result<Output, CampaignCommandError>>,
-    result: Result<Output, CampaignApplyError>,
-) -> Result<AppliedMutation, FailedMutation> {
-    match result {
-        Ok(output) => Ok(AppliedMutation::new(
-            respond_to,
-            output,
-            CampaignCommandError::OutcomeUnknown,
-            true,
-        )),
-        Err(CampaignApplyError::Command(error)) => Err(command_failure(respond_to, error)),
-        Err(CampaignApplyError::Operation(error)) => Err(FailedMutation::Operation(error)),
-        Err(CampaignApplyError::CorruptStoredState) => {
-            Err(FailedMutation::Corrupt("mail campaign"))
-        }
-    }
-}
-
-fn auth_response<Output>(
-    respond_to: oneshot::Sender<Result<Output, AuthCommandError>>,
-    result: Result<Output, AuthApplyError>,
-) -> Result<AppliedMutation, FailedMutation>
-where
-    Output: Send + 'static,
-{
-    match result {
-        Ok(output) => Ok(AppliedMutation::new(
-            respond_to,
-            output,
-            AuthCommandError::OutcomeUnknown,
-            false,
-        )),
-        Err(AuthApplyError::Command(error)) => Err(command_failure(respond_to, error)),
-        Err(AuthApplyError::Operation(source)) => Err(FailedMutation::Operation(source)),
-        Err(AuthApplyError::CorruptStoredState) => Err(FailedMutation::Corrupt("admin identity")),
-    }
-}
-
-fn release_response<Output: Send + 'static>(
-    respond_to: oneshot::Sender<Result<Output, ReleaseCommandError>>,
-    result: Result<Output, ReleaseApplyError>,
-) -> Result<AppliedMutation, FailedMutation> {
-    match result {
-        Ok(output) => Ok(AppliedMutation::new(
-            respond_to,
-            output,
-            ReleaseCommandError::OutcomeUnknown,
-            true,
-        )),
-        Err(ReleaseApplyError::Command(error)) => Err(command_failure(respond_to, error)),
-        Err(ReleaseApplyError::Operation(source)) => Err(FailedMutation::Operation(source)),
-        Err(ReleaseApplyError::CorruptStoredState) => Err(FailedMutation::Corrupt("release")),
-    }
-}
-
-fn profile_response<Output>(
-    respond_to: oneshot::Sender<Result<Output, ProfileCommandError>>,
-    result: Result<Output, ProfileApplyError>,
-) -> Result<AppliedMutation, FailedMutation>
-where
-    Output: Send + 'static,
-{
-    match result {
-        Ok(output) => Ok(AppliedMutation::new(
-            respond_to,
-            output,
-            ProfileCommandError::OutcomeUnknown,
-            true,
-        )),
-        Err(ProfileApplyError::Command(error)) => Err(command_failure(respond_to, error)),
-        Err(ProfileApplyError::Operation(source)) => Err(FailedMutation::Operation(source)),
-        Err(ProfileApplyError::CorruptStoredState) => Err(FailedMutation::Corrupt("user profile")),
-    }
-}
-
-fn database_response<Output>(
-    respond_to: oneshot::Sender<Result<Output, DatabaseCommandError>>,
-    result: Result<Output, ApplyError>,
-    crash_test_candidate: bool,
-) -> Result<AppliedMutation, FailedMutation>
-where
-    Output: Send + 'static,
-{
-    match result {
-        Ok(output) => Ok(AppliedMutation::new(
-            respond_to,
-            output,
-            DatabaseCommandError::OutcomeUnknown,
-            crash_test_candidate,
-        )),
-        Err(ApplyError::Command(error)) => Err(command_failure(respond_to, error)),
-        Err(ApplyError::Operation(source)) => Err(FailedMutation::Operation(source)),
-        Err(ApplyError::Corrupt(entity)) => Err(FailedMutation::Corrupt(entity)),
-    }
-}
-
-fn command_failure<Output, CommandError>(
-    respond_to: oneshot::Sender<Result<Output, CommandError>>,
-    error: CommandError,
-) -> FailedMutation
-where
-    Output: Send + 'static,
-    CommandError: Send + 'static,
-{
-    FailedMutation::Command(Box::new(move || {
-        let _ = respond_to.send(Err(error));
-    }))
-}
-
-impl ApplyError {
-    fn startup(error: StartupSnapshotMutationError) -> Self {
-        match error {
-            StartupSnapshotMutationError::Command(error) => Self::Command(error),
-            StartupSnapshotMutationError::Operation(source) => Self::Operation(source),
-            StartupSnapshotMutationError::CorruptStoredState => {
-                Self::Corrupt("startup publication state")
-            }
-        }
-    }
-
-    fn publication(error: PublicationMutationError) -> Self {
-        match error {
-            PublicationMutationError::Command(error) => Self::Command(error),
-            PublicationMutationError::Operation(source) => Self::Operation(source),
-            PublicationMutationError::CorruptStoredState => Self::Corrupt("canonical publication"),
-        }
-    }
-
-    fn source(error: SourceApplyError) -> Self {
-        match error {
-            SourceApplyError::Command(error) => Self::Command(error),
-            SourceApplyError::Operation(source) => Self::Operation(source),
-            SourceApplyError::CorruptStoredState => Self::Corrupt("managed source"),
-        }
-    }
-}
-
-impl FailedMutation {
-    fn finish(self) -> Result<(), DatabaseWriterError> {
-        match self {
-            Self::Command(respond) => {
-                respond();
-                Ok(())
-            }
-            Self::Operation(source) => Err(DatabaseWriterError::Operation { source }),
-            Self::Corrupt(entity) => Err(DatabaseWriterError::CorruptData { entity }),
-        }
-    }
-}
-
 #[cfg(test)]
 const CRASH_POINT_ENV: &str = "MAINCOPY_TEST_WRITER_CRASH_POINT";
 
@@ -1109,19 +565,13 @@ fn abort_at(reached: WriterCrashPoint) {
 }
 
 #[cfg(test)]
-struct WriterTestControl {
-    dequeued: std::sync::Arc<Barrier>,
-    release: std::sync::Arc<Barrier>,
+pub(super) fn abort_before_commit_for_test() {
+    abort_at(WriterCrashPoint::AfterApplyBeforeCommit);
 }
 
 #[cfg(test)]
-impl WriterTestControl {
-    fn new() -> Self {
-        Self {
-            dequeued: std::sync::Arc::new(Barrier::new(2)),
-            release: std::sync::Arc::new(Barrier::new(2)),
-        }
-    }
+fn abort_after_commit_for_test() {
+    abort_at(WriterCrashPoint::AfterCommitBeforeReply);
 }
 
 #[derive(Debug, Error)]
@@ -1187,12 +637,26 @@ impl DatabaseWriterError {
     }
 }
 
-fn classify_database_failure(error: &sqlx::Error) -> DatabaseCondition {
-    let code = error
+fn sqlite_error_code(error: &sqlx::Error) -> Option<u32> {
+    if let Some(code) = error
         .as_database_error()
         .and_then(|error| error.code())
         .and_then(|code| code.parse::<u32>().ok())
-        .map(|code| code & 0xff);
+    {
+        return Some(code);
+    }
+    if let sqlx::Error::Protocol(message) = error
+        && let Some((_, rest)) = message.split_once("error returned from database: (code: ")
+        && let Some((digits, _)) = rest.split_once(')')
+        && let Ok(code) = digits.parse::<u32>()
+    {
+        return Some(code);
+    }
+    None
+}
+
+fn classify_database_failure(error: &sqlx::Error) -> DatabaseCondition {
+    let code = sqlite_error_code(error).map(|code| code & 0xff);
     match code {
         Some(11 | 26) => DatabaseCondition::Corruption,
         Some(13) => DatabaseCondition::DiskFull,
@@ -1210,16 +674,23 @@ mod tests {
         task::{Context, Poll, Waker},
     };
 
+    use sqlx::Connection as _;
     use time::OffsetDateTime;
     use uuid::Uuid;
 
     use super::*;
     use crate::{
-        config::{DatabaseBusyTimeout, DatabaseReadPoolSize, DatabaseWriterQueueCapacity},
-        database,
+        config::{
+            DatabaseBusyTimeout, DatabaseConfigurationView, DatabaseReadPoolSize,
+            DatabaseWriterQueueCapacity,
+        },
+        database::{
+            self, DatabaseAdmissionError, DatabaseCommandError, DatabaseMutationError,
+            DatabaseStore,
+        },
         domain::publication::store::{
-            ActivationIntent, BeginPublishNow, BeginScheduledActivation, FinishPublication,
-            InstallStartupSnapshot, ObservedPostRevision, PublicationRoute,
+            ActivationIntent, BeginPublishNow, BeginScheduledActivation, CommandIdempotencyKey,
+            FinishPublication, InstallStartupSnapshot, ObservedPostRevision, PublicationRoute,
             PublicationRouteOwnershipError, PublishNowState, SchedulePublication, SiteHead,
         },
     };
@@ -1238,54 +709,73 @@ mod tests {
     const CRASH_DATABASE_ENV: &str = "MAINCOPY_TEST_WRITER_CRASH_DATABASE";
     const CRASH_HELPER_TEST: &str = "database::writer::tests::begin_publication_crash_process";
 
-    fn configuration(path: &Path) -> crate::config::DatabaseConfigurationView<'_> {
-        crate::config::DatabaseConfigurationView {
+    fn configuration(path: &Path) -> DatabaseConfigurationView<'_> {
+        configuration_with_capacity(path, 8)
+    }
+
+    fn configuration_with_capacity(path: &Path, capacity: usize) -> DatabaseConfigurationView<'_> {
+        DatabaseConfigurationView {
             path,
             busy_timeout: DatabaseBusyTimeout::from_milliseconds(1_000).unwrap(),
-            writer_queue_capacity: DatabaseWriterQueueCapacity::new(8).unwrap(),
+            writer_queue_capacity: DatabaseWriterQueueCapacity::new(capacity).unwrap(),
             read_pool_size: DatabaseReadPoolSize::new(2).unwrap(),
         }
     }
 
-    async fn database_with_initial_snapshot() -> (tempfile::TempDir, PathBuf, BootstrappedDatabase)
-    {
+    async fn database_with_initial_snapshot(
+        capacity: usize,
+    ) -> (tempfile::TempDir, PathBuf, DatabaseStore, DatabaseWriter) {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("state/maincopy.db");
-        let mut database = database::bootstrap(configuration(&path)).await.unwrap();
-        sqlx::query(
-            "INSERT INTO site_revisions (\
-                site_revision_digest, version, activated_at_ns\
-             ) VALUES (?, 1, 10)",
-        )
-        .bind(site_digest(0x10).as_bytes().as_slice())
-        .execute(&mut database._writer)
-        .await
-        .unwrap();
-        sqlx::query(
-            "INSERT INTO site_state (singleton, current_site_digest, version) VALUES (1, ?, 1)",
-        )
-        .bind(site_digest(0x10).as_bytes().as_slice())
-        .execute(&mut database._writer)
-        .await
-        .unwrap();
-        sqlx::query(
-            "INSERT INTO post_revisions (\
-                stable_post_id, revision_digest, slug, publication_status, first_observed_at_ns\
-             ) VALUES (?, ?, 'first', 'publishable', 1)",
-        )
-        .bind(uuid(POST_ID).as_bytes().as_slice())
-        .bind(REVISION_BYTES.as_slice())
-        .execute(&mut database._writer)
-        .await
-        .unwrap();
-        (root, path, database)
+        let (store, writer) = database::open(configuration_with_capacity(&path, capacity))
+            .await
+            .unwrap();
+        store
+            .sole_writer()
+            .write::<_, WriteError, _>(move |conn, _now| {
+                Box::pin(async move {
+                    sqlx::query(
+                        "INSERT INTO site_revisions (\
+                            site_revision_digest, version, activated_at_ns\
+                         ) VALUES (?, 1, 10)",
+                    )
+                    .bind(site_digest(0x10).as_bytes().as_slice())
+                    .execute(&mut *conn)
+                    .await?;
+                    sqlx::query(
+                        "INSERT INTO site_state (singleton, current_site_digest, version) \
+                         VALUES (1, ?, 1)",
+                    )
+                    .bind(site_digest(0x10).as_bytes().as_slice())
+                    .execute(&mut *conn)
+                    .await?;
+                    sqlx::query(
+                        "INSERT INTO post_revisions (\
+                            stable_post_id, revision_digest, slug, publication_status, \
+                            first_observed_at_ns\
+                         ) VALUES (?, ?, 'first', 'publishable', 1)",
+                    )
+                    .bind(uuid(POST_ID).as_bytes().as_slice())
+                    .bind(REVISION_BYTES.as_slice())
+                    .execute(&mut *conn)
+                    .await?;
+                    Ok(())
+                })
+            })
+            .await
+            .unwrap();
+        (root, path, store, writer)
     }
 
-    async fn empty_database() -> (tempfile::TempDir, PathBuf, BootstrappedDatabase) {
+    async fn empty_database(
+        capacity: usize,
+    ) -> (tempfile::TempDir, PathBuf, DatabaseStore, DatabaseWriter) {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("state/maincopy.db");
-        let database = database::bootstrap(configuration(&path)).await.unwrap();
-        (root, path, database)
+        let (store, writer) = database::open(configuration_with_capacity(&path, capacity))
+            .await
+            .unwrap();
+        (root, path, store, writer)
     }
 
     fn uuid(value: &str) -> Uuid {
@@ -1423,17 +913,16 @@ mod tests {
         );
     }
 
-    async fn count_canonical_publications(database: &mut BootstrappedDatabase) -> i64 {
+    async fn count_canonical_publications(store: &DatabaseStore) -> i64 {
         sqlx::query_scalar("SELECT count(*) FROM canonical_publications")
-            .fetch_one(&mut database._writer)
+            .fetch_one(store.readers())
             .await
             .unwrap()
     }
 
     #[tokio::test]
     async fn startup_snapshot_install_is_idempotent_cas_guarded_and_reuses_history() {
-        let (_root, path, database) = empty_database().await;
-        let (store, writer) = database.into_store(4);
+        let (_root, path, store, writer) = empty_database(4).await;
         let shutdown = CancellationToken::new();
         let task = tokio::spawn(writer.run(shutdown.clone()));
 
@@ -1497,24 +986,24 @@ mod tests {
 
         stop_writer(shutdown, task).await;
         drop(store);
-        let mut reopened = database::bootstrap(configuration(&path)).await.unwrap();
+        let (reopened_store, reopened_writer) = database::open(configuration(&path)).await.unwrap();
         let site_revisions: i64 = sqlx::query_scalar("SELECT count(*) FROM site_revisions")
-            .fetch_one(&mut reopened._writer)
+            .fetch_one(reopened_store.readers())
             .await
             .unwrap();
         let post_revisions: i64 = sqlx::query_scalar("SELECT count(*) FROM post_revisions")
-            .fetch_one(&mut reopened._writer)
+            .fetch_one(reopened_store.readers())
             .await
             .unwrap();
         assert_eq!(site_revisions, 2);
         assert_eq!(post_revisions, 1);
-        reopened.close().await.unwrap();
+        reopened_writer.close().await.unwrap();
+        drop(reopened_store);
     }
 
     #[tokio::test]
     async fn immediate_publication_is_recoverable_and_idempotent() {
-        let (_root, path, database) = empty_database().await;
-        let (store, writer) = database.into_store(8);
+        let (_root, path, store, writer) = empty_database(8).await;
         let shutdown = CancellationToken::new();
         let task = tokio::spawn(writer.run(shutdown.clone()));
 
@@ -1669,12 +1158,12 @@ mod tests {
 
         stop_writer(shutdown, task).await;
         drop(store);
-        let mut reopened = database::bootstrap(configuration(&path)).await.unwrap();
+        let (reopened_store, reopened_writer) = database::open(configuration(&path)).await.unwrap();
         let routes: Vec<(String, Vec<u8>, Vec<u8>, String)> = sqlx::query_as(
             "SELECT route, stable_post_id, revision_digest, kind \
              FROM publication_routes ORDER BY route",
         )
-        .fetch_all(&mut reopened._writer)
+        .fetch_all(reopened_store.readers())
         .await
         .unwrap();
         assert_eq!(routes.len(), 3);
@@ -1694,7 +1183,7 @@ mod tests {
              FROM canonical_publications WHERE publication_id = ?",
         )
         .bind(uuid(PUBLICATION_ID).as_bytes().as_slice())
-        .fetch_one(&mut reopened._writer)
+        .fetch_one(reopened_store.readers())
         .await
         .unwrap();
         assert_eq!(canonical.0, "published");
@@ -1702,13 +1191,13 @@ mod tests {
         assert_eq!(canonical.2, candidate.as_bytes());
         assert_eq!(canonical.3, content_digest(0x44).as_bytes());
         assert_eq!(canonical.4, preview_digest(0x55).as_bytes());
-        reopened.close().await.unwrap();
+        reopened_writer.close().await.unwrap();
+        drop(reopened_store);
     }
 
     #[tokio::test]
     async fn publication_finish_rejects_a_route_claimed_after_activation_began() {
-        let (_root, _path, database) = empty_database().await;
-        let (store, writer) = database.into_store(8);
+        let (_root, _path, store, writer) = empty_database(8).await;
         let shutdown = CancellationToken::new();
         let task = tokio::spawn(writer.run(shutdown.clone()));
 
@@ -1802,8 +1291,7 @@ mod tests {
 
     #[tokio::test]
     async fn scheduled_publication_reserves_routes_and_replays_retained_content() {
-        let (_root, path, database) = empty_database().await;
-        let (store, writer) = database.into_store(8);
+        let (_root, path, store, writer) = empty_database(8).await;
         let shutdown = CancellationToken::new();
         let task = tokio::spawn(writer.run(shutdown.clone()));
 
@@ -1945,9 +1433,9 @@ mod tests {
 
         stop_writer(shutdown, task).await;
         drop(store);
-        let mut reopened = database::bootstrap(configuration(&path)).await.unwrap();
+        let (reopened_store, reopened_writer) = database::open(configuration(&path)).await.unwrap();
         let reserved_routes: i64 = sqlx::query_scalar("SELECT count(*) FROM publication_routes")
-            .fetch_one(&mut reopened._writer)
+            .fetch_one(reopened_store.readers())
             .await
             .unwrap();
         assert_eq!(reserved_routes, 3);
@@ -1956,12 +1444,11 @@ mod tests {
              FROM canonical_publications WHERE publication_id = ?",
         )
         .bind(uuid(PUBLICATION_ID).as_bytes().as_slice())
-        .fetch_one(&mut reopened._writer)
+        .fetch_one(reopened_store.readers())
         .await
         .unwrap();
         assert_eq!(persisted.0, retained.as_bytes());
         assert_eq!(persisted.1, preview_digest(0x55).as_bytes());
-        let (reopened_store, reopened_writer) = reopened.into_store(8);
         let reopened_shutdown = CancellationToken::new();
         let reopened_task = tokio::spawn(reopened_writer.run(reopened_shutdown.clone()));
         assert!(matches!(
@@ -1983,8 +1470,7 @@ mod tests {
 
     #[tokio::test]
     async fn publication_begin_guards_head_history_concurrency_and_creation_identity() {
-        let (_root, _path, database) = empty_database().await;
-        let (store, writer) = database.into_store(8);
+        let (_root, _path, store, writer) = empty_database(8).await;
         let shutdown = CancellationToken::new();
         let task = tokio::spawn(writer.run(shutdown.clone()));
         let first = store
@@ -2068,8 +1554,7 @@ mod tests {
 
     #[tokio::test]
     async fn publication_begin_rejects_a_draft_revision_without_consuming_the_key() {
-        let (_root, _path, database) = empty_database().await;
-        let (store, writer) = database.into_store(4);
+        let (_root, _path, store, writer) = empty_database(4).await;
         let shutdown = CancellationToken::new();
         let task = tokio::spawn(writer.run(shutdown.clone()));
         let mut install = startup_command(None, site_digest(0x40));
@@ -2104,8 +1589,9 @@ mod tests {
             return;
         };
         let path = PathBuf::from(path);
-        let database = database::bootstrap(configuration(&path)).await.unwrap();
-        let (handle, writer) = database.into_store(1);
+        let (handle, writer) = database::open(configuration_with_capacity(&path, 1))
+            .await
+            .unwrap();
         let _task = tokio::spawn(writer.run(CancellationToken::new()));
         let response = handle
             .publications
@@ -2130,22 +1616,25 @@ mod tests {
             (WriterCrashPoint::AfterApplyBeforeCommit, 0),
             (WriterCrashPoint::AfterCommitBeforeReply, 1),
         ] {
-            let (_root, path, database) = database_with_initial_snapshot().await;
-            database.close().await.unwrap();
+            let (_root, path, store, writer) = database_with_initial_snapshot(4).await;
+            writer.close().await.unwrap();
+            drop(store);
 
             run_crash_process(&path, crash_point);
 
-            let mut reopened = database::bootstrap(configuration(&path)).await.unwrap();
+            let (reopened_store, reopened_writer) =
+                database::open(configuration_with_capacity(&path, 1))
+                    .await
+                    .unwrap();
             assert_eq!(
-                count_canonical_publications(&mut reopened).await,
+                count_canonical_publications(&reopened_store).await,
                 committed_rows
             );
 
             if crash_point == WriterCrashPoint::AfterCommitBeforeReply {
-                let (handle, writer) = reopened.into_store(1);
                 let shutdown = CancellationToken::new();
-                let task = tokio::spawn(writer.run(shutdown.clone()));
-                let retry = handle
+                let task = tokio::spawn(reopened_writer.run(shutdown.clone()));
+                let retry = reopened_store
                     .publications
                     .begin_publish_now(begin_publication(
                         COMMAND_ID,
@@ -2165,47 +1654,46 @@ mod tests {
                 assert_eq!(retry.publication_id, uuid(PUBLICATION_ID));
                 assert_eq!(retry.candidate_site_digest, site_digest(0x20));
                 stop_writer(shutdown, task).await;
-                drop(handle);
+                drop(reopened_store);
 
-                let mut reopened = database::bootstrap(configuration(&path)).await.unwrap();
-                assert_eq!(count_canonical_publications(&mut reopened).await, 1);
-                reopened.close().await.unwrap();
+                let (verified_store, verified_writer) =
+                    database::open(configuration(&path)).await.unwrap();
+                assert_eq!(count_canonical_publications(&verified_store).await, 1);
+                verified_writer.close().await.unwrap();
+                drop(verified_store);
             } else {
-                reopened.close().await.unwrap();
+                reopened_writer.close().await.unwrap();
+                drop(reopened_store);
             }
         }
     }
 
     #[tokio::test]
     async fn a_dropped_response_does_not_cancel_an_accepted_write() {
-        let (_root, _path, database) = database_with_initial_snapshot().await;
-        let control = WriterTestControl::new();
-        let dequeued = control.dequeued.clone();
-        let release = control.release.clone();
-        let (handle, writer) = database.into_store_with_control(4, control);
+        let (_root, _path, handle, writer) = database_with_initial_snapshot(4).await;
         let shutdown = CancellationToken::new();
         let task = tokio::spawn(writer.run(shutdown.clone()));
 
-        let abandoned_handle = handle.clone();
-        let abandoned = tokio::spawn(async move {
-            abandoned_handle
-                .publications
-                .begin_publish_now(begin_publication(
-                    COMMAND_ID,
-                    PUBLICATION_ID,
-                    SiteHead {
-                        digest: site_digest(0x10),
-                        version: 1,
-                    },
-                    site_digest(0x20),
-                    20,
-                ))
-                .await
-        });
-        dequeued.wait().await;
-        abandoned.abort();
-        assert!(abandoned.await.unwrap_err().is_cancelled());
-        release.wait().await;
+        let (started, release) = handle.sole_writer().mutations().hold();
+        started.await.unwrap();
+
+        let mut abandoned = Box::pin(handle.publications.begin_publish_now(begin_publication(
+            COMMAND_ID,
+            PUBLICATION_ID,
+            SiteHead {
+                digest: site_digest(0x10),
+                version: 1,
+            },
+            site_digest(0x20),
+            20,
+        )));
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            abandoned.as_mut().poll(&mut context),
+            Poll::Pending
+        ));
+        drop(abandoned);
+        release.send(()).unwrap();
 
         let replay = handle
             .publications
@@ -2231,8 +1719,7 @@ mod tests {
 
     #[tokio::test]
     async fn command_failure_rolls_back_and_writer_continues() {
-        let (_root, path, database) = database_with_initial_snapshot().await;
-        let (handle, writer) = database.into_store(4);
+        let (_root, path, handle, writer) = database_with_initial_snapshot(4).await;
         let shutdown = CancellationToken::new();
         let task = tokio::spawn(writer.run(shutdown.clone()));
 
@@ -2274,16 +1761,17 @@ mod tests {
         stop_writer(shutdown, task).await;
         drop(handle);
 
-        let mut reopened = database::bootstrap(configuration(&path)).await.unwrap();
+        let (reopened_store, reopened_writer) = database::open(configuration(&path)).await.unwrap();
         let key_count: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM canonical_publications WHERE creation_key = ?",
         )
         .bind(uuid(COMMAND_ID).as_bytes().as_slice())
-        .fetch_one(&mut reopened._writer)
+        .fetch_one(reopened_store.readers())
         .await
         .unwrap();
         assert_eq!(key_count, 1);
-        reopened.close().await.unwrap();
+        reopened_writer.close().await.unwrap();
+        drop(reopened_store);
     }
 
     #[test]
@@ -2308,29 +1796,37 @@ mod tests {
 
     #[tokio::test]
     async fn writer_checkpoints_the_wal_and_returns_typed_failure_when_a_transaction_blocks_it() {
-        let (_root, _path, database) = database_with_initial_snapshot().await;
-        let (handle, mut writer) = database.into_store(4);
+        let (_root, path, handle, writer) = database_with_initial_snapshot(4).await;
         writer.checkpoint().await.unwrap();
         assert!(handle.health.metrics.wal_frames.get() >= 1);
         assert_eq!(
             handle.health.metrics.wal_frames.get(),
             handle.health.metrics.checkpointed_frames.get()
         );
-        sqlx::query("BEGIN IMMEDIATE")
-            .execute(&mut writer.connection)
-            .await
-            .unwrap();
-        let error = writer.checkpoint().await.unwrap_err();
-        assert!(matches!(error, DatabaseWriterError::Checkpoint { .. }));
-        assert_eq!(error.condition(), DatabaseCondition::CheckpointFailed);
-        sqlx::query("ROLLBACK")
-            .execute(&mut writer.connection)
-            .await
-            .unwrap();
+        let metrics = handle.health.metrics.clone();
         let shutdown = CancellationToken::new();
         shutdown.cancel();
         writer.run(shutdown).await.unwrap();
         assert_eq!(handle.health.metrics.writer_up.get(), 0);
+        drop(handle);
+
+        let mut connection = SqliteConnection::connect(path.to_str().unwrap())
+            .await
+            .unwrap();
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut connection)
+            .await
+            .unwrap();
+        let error = checkpoint_connection(&mut connection, &metrics)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, DatabaseWriterError::Checkpoint { .. }));
+        assert_eq!(error.condition(), DatabaseCondition::CheckpointFailed);
+        sqlx::query("ROLLBACK")
+            .execute(&mut connection)
+            .await
+            .unwrap();
+        connection.close().await.unwrap();
     }
 
     #[tokio::test]
@@ -2348,8 +1844,13 @@ mod tests {
             .execute(&mut connection)
             .await
             .unwrap_err();
+        let commit_message = format!("commit a write transaction: {source}");
         assert_eq!(
             DatabaseWriterError::Operation { source }.condition(),
+            DatabaseCondition::DiskFull
+        );
+        assert_eq!(
+            map_sole_writer_message(commit_message).condition(),
             DatabaseCondition::DiskFull
         );
         connection.close().await.unwrap();
@@ -2366,8 +1867,18 @@ mod tests {
             .await
             .unwrap_err();
         connection.close().await.unwrap();
+        let begin_message = format!("begin a write transaction: {source}");
+        let rollback_message = format!("roll back a write transaction: {source}");
         assert_eq!(
             DatabaseWriterError::Begin { source }.condition(),
+            DatabaseCondition::Corruption
+        );
+        assert_eq!(
+            map_sole_writer_message(begin_message).condition(),
+            DatabaseCondition::Corruption
+        );
+        assert_eq!(
+            map_sole_writer_message(rollback_message).condition(),
             DatabaseCondition::Corruption
         );
         assert_eq!(
@@ -2394,49 +1905,40 @@ mod tests {
     #[tokio::test]
     #[cfg(unix)]
     async fn writer_shutdown_unlocks_a_descriptor_inherited_before_exec() {
-        let (_root, path, database) = empty_database().await;
-        let inherited_descriptor = database._ownership_lock.try_clone().unwrap();
-        let (handle, writer) = database.into_store(4);
+        let (_root, path, handle, writer) = empty_database(4).await;
+        let inherited_descriptor = writer.clone_ownership_lock().unwrap();
         let shutdown = CancellationToken::new();
         let task = tokio::spawn(writer.run(shutdown.clone()));
 
         stop_writer(shutdown, task).await;
         drop(handle);
 
-        let reopened = database::bootstrap(configuration(&path)).await.unwrap();
-        reopened.close().await.unwrap();
+        let (reopened_store, reopened_writer) = database::open(configuration(&path)).await.unwrap();
+        reopened_writer.close().await.unwrap();
+        drop(reopened_store);
         drop(inherited_descriptor);
     }
 
     #[tokio::test]
     async fn bounded_queue_rejects_full_then_drains_accepted_commands_on_shutdown() {
-        let (_root, path, database) = empty_database().await;
-        let control = WriterTestControl::new();
-        let dequeued = control.dequeued.clone();
-        let release = control.release.clone();
-        let (handle, writer) = database.into_store_with_control(1, control);
+        let (_root, path, handle, writer) = empty_database(1).await;
         let shutdown = CancellationToken::new();
         let task = tokio::spawn(writer.run(shutdown.clone()));
 
-        let first_handle = handle.clone();
-        let first = tokio::spawn(async move {
-            first_handle
-                .publications
-                .install_startup_snapshot(startup_command(None, site_digest(0x11)))
-                .await
-        });
-        dequeued.wait().await;
-        let mut second = Box::pin(
+        let (started, release) = handle.sole_writer().mutations().hold();
+        started.await.unwrap();
+
+        let mut queued = Box::pin(
             handle
                 .publications
-                .install_startup_snapshot(startup_command(None, site_digest(0x22))),
+                .install_startup_snapshot(startup_command(None, site_digest(0x11))),
         );
         let mut context = Context::from_waker(Waker::noop());
-        assert!(matches!(second.as_mut().poll(&mut context), Poll::Pending));
+        assert!(matches!(queued.as_mut().poll(&mut context), Poll::Pending));
         assert_eq!(
             handle
                 .publications
-                .install_startup_snapshot(startup_command(None, site_digest(0x33)))
+                .install_startup_snapshot(startup_command(None, site_digest(0x22)))
                 .await,
             Err(DatabaseMutationError::Admission(
                 DatabaseAdmissionError::QueueFull
@@ -2447,20 +1949,15 @@ mod tests {
         assert_eq!(handle.health.metrics.queue_depth.get(), 1);
         assert_eq!(handle.health.metrics.queue_capacity.get(), 1);
         assert_eq!(handle.health.metrics.writer_up.get(), 1);
+
         shutdown.cancel();
-        release.wait().await;
-        first.await.unwrap().unwrap();
-        assert_eq!(
-            second.await,
-            Err(DatabaseMutationError::Command(
-                DatabaseCommandError::Rejected
-            ))
-        );
+        release.send(()).unwrap();
+        queued.await.unwrap();
         task.await.unwrap().unwrap();
         assert_eq!(
             handle
                 .publications
-                .install_startup_snapshot(startup_command(None, site_digest(0x44)))
+                .install_startup_snapshot(startup_command(None, site_digest(0x33)))
                 .await,
             Err(DatabaseMutationError::Admission(
                 DatabaseAdmissionError::WriterClosed
@@ -2468,19 +1965,19 @@ mod tests {
         );
         drop(handle);
 
-        let mut reopened = database::bootstrap(configuration(&path)).await.unwrap();
+        let (reopened_store, reopened_writer) = database::open(configuration(&path)).await.unwrap();
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM site_revisions")
-            .fetch_one(&mut reopened._writer)
+            .fetch_one(reopened_store.readers())
             .await
             .unwrap();
         assert_eq!(count, 1);
-        reopened.close().await.unwrap();
+        reopened_writer.close().await.unwrap();
+        drop(reopened_store);
     }
 
     #[tokio::test]
     async fn losing_every_handle_stops_the_writer_as_a_failure() {
-        let (_root, _path, database) = empty_database().await;
-        let (handle, writer) = database.into_store(1);
+        let (_root, _path, handle, writer) = empty_database(1).await;
         let shutdown = CancellationToken::new();
         let task = tokio::spawn(writer.run(shutdown));
         drop(handle);

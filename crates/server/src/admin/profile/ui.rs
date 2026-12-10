@@ -26,11 +26,10 @@ use crate::{
         request_id::RequestId,
         ui::{PageKind, adapt_security_response, mutation_error_response, page_response, redirect},
     },
+    database::ProfileStore,
     domain::{
         auth::store::AdminMutationKey,
-        profile::{
-            ProfilePrecondition, ProfileStore, SetTipRecipient, StoredUserProfile, UpdateProfile,
-        },
+        profile::{ProfilePrecondition, SetTipRecipient, StoredUserProfile, UpdateProfile},
         publication::activation::PublicationCoordinatorHandle,
     },
 };

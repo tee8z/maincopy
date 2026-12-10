@@ -28,13 +28,12 @@ use super::{
     request_id::RequestId,
 };
 use crate::{
-    database::store::DatabaseAdmissionError,
+    database::{DatabaseAdmissionError, ProfileMutationError, ProfileStore},
     domain::{
         auth::store::{AdminMutationKey, MutationAuditContext},
         profile::{
-            ProfileCommandError, ProfileLoadError, ProfileMutationError, ProfilePrecondition,
-            ProfileStore, SetTipRecipient, StoredTipRecipientSetting, StoredUserProfile,
-            UpdateProfile,
+            ProfileCommandError, ProfileLoadError, ProfilePrecondition, SetTipRecipient,
+            StoredTipRecipientSetting, StoredUserProfile, UpdateProfile,
         },
         publication::activation::{
             ProfileTransitionError, PublicationCoordinatorHandle, PublicationCoordinatorUnavailable,

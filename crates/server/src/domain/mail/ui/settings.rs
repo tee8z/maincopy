@@ -19,6 +19,7 @@ use crate::{
         ui::{self as admin_ui, PageKind},
     },
     config::ConfigurationErrors,
+    database::SubscriberMutationError,
     domain::{
         auth::store::AdminMutationKey,
         mail::{
@@ -28,7 +29,7 @@ use crate::{
             },
             privacy::notice_url,
             settings::{SettingsActivation, StoredMailSettings, UpdateMailSettings},
-            subscriber::{SubscriberCommandError, store::SubscriberMutationError},
+            subscriber::SubscriberCommandError,
         },
     },
 };

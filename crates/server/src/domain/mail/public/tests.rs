@@ -251,7 +251,7 @@ mod subscriber_routes {
         async fn start() -> Self {
             let root = tempfile::tempdir().unwrap();
             let path = root.path().join("state/maincopy.db");
-            let database = database::bootstrap(DatabaseConfigurationView {
+            let (store, writer) = database::open(DatabaseConfigurationView {
                 path: &path,
                 busy_timeout: DatabaseBusyTimeout::from_milliseconds(1000).unwrap(),
                 writer_queue_capacity: DatabaseWriterQueueCapacity::new(32).unwrap(),
@@ -259,7 +259,6 @@ mod subscriber_routes {
             })
             .await
             .unwrap();
-            let (store, writer) = database.into_store(32);
             let shutdown = CancellationToken::new();
             let cancellation = shutdown.clone();
             let writer = tokio::spawn(async move {

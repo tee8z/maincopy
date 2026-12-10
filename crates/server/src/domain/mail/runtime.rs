@@ -18,11 +18,14 @@ use super::{
     public::{self as public_mail, PublicMailState},
     ses::{CredentialError, ResourceName, SesClient, SesConfiguration, SesCredentials, SesRegion},
     settings::{EffectiveMailSettings, MailSettingsSource},
-    subscriber::store::{SubscriberLoadError, SubscriberMutationError},
+    subscriber::store::SubscriberLoadError,
     ui::{MailReviewBinding, MailUiAccess},
 };
 
-use crate::{database::DatabaseStore, domain::auth::store::AuthLoadError};
+use crate::{
+    database::{DatabaseStore, SubscriberMutationError},
+    domain::auth::store::AuthLoadError,
+};
 
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 pub(crate) enum MailReviewAccessError {

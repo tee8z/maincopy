@@ -10,8 +10,8 @@ use url::Url;
 use super::{
     config::{MailConfiguration, SubscriptionPolicy},
     public::{page, private_response},
-    subscriber::store::SubscriberStore,
 };
+use crate::database::SubscriberStore;
 
 pub(super) const NOTICE_PATH: &str = "/email/privacy";
 

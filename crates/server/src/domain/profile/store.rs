@@ -4,14 +4,12 @@ use maincopy_shared::{
     auth::{AdminScope, UserId, UserStatus},
     profile::{LightningAddress, ProfileDisplayName, ProfileVersion},
 };
-use sqlx::{FromRow, Sqlite, SqlitePool, Transaction};
+use sqlx::{FromRow, SqliteConnection, SqlitePool};
 use thiserror::Error;
 use time::{OffsetDateTime, UtcOffset};
-use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::database::fingerprint::CommandFingerprintBuilder;
-use crate::database::store::{DatabaseAdmissionError, Mutation, MutationSender};
 #[cfg(test)]
 use crate::domain::auth::store::AdminMutationKey;
 use crate::domain::auth::store::{
@@ -24,23 +22,14 @@ use super::ProfilePrecondition;
 const LNURL_HRP: bech32::Hrp = bech32::Hrp::parse_unchecked("lnurl");
 const LNURL_PAY_PATH: &str = "/.well-known/lnurlp/";
 
-/// Profile persistence accessed through query-only readers and the sole writer.
-#[derive(Clone)]
-pub(crate) struct ProfileStore {
-    readers: SqlitePool,
-    mutations: MutationSender,
-}
+/// Pure SQL queries for profiles and site tip recipients.
+#[derive(Clone, Default)]
+pub(crate) struct ProfileSql;
 
-impl ProfileStore {
-    pub(crate) const fn new(readers: SqlitePool, mutations: mpsc::Sender<Mutation>) -> Self {
-        Self {
-            readers,
-            mutations: MutationSender::new(mutations),
-        }
-    }
-
+impl ProfileSql {
     pub(crate) async fn profile(
         &self,
+        readers: &SqlitePool,
         user_id: UserId,
     ) -> Result<Option<StoredUserProfile>, ProfileLoadError> {
         let row = sqlx::query_as::<_, UserProfileRow>(
@@ -48,7 +37,7 @@ impl ProfileStore {
              FROM user_profiles WHERE user_id = ?",
         )
         .bind(user_id.as_uuid().as_bytes().as_slice())
-        .fetch_optional(&self.readers)
+        .fetch_optional(readers)
         .await?;
         row.map(|row| StoredUserProfile::try_from_row(user_id, row))
             .transpose()
@@ -56,12 +45,13 @@ impl ProfileStore {
 
     pub(crate) async fn active_tip_recipient(
         &self,
+        readers: &SqlitePool,
     ) -> Result<StoredTipRecipientSetting, ProfileLoadError> {
         let row = sqlx::query_as::<_, TipRecipientSettingRow>(
             "SELECT recipient_user_id, version, updated_at_ns \
              FROM site_tip_recipient WHERE singleton = 1",
         )
-        .fetch_optional(&self.readers)
+        .fetch_optional(readers)
         .await?
         .ok_or(ProfileLoadError::MissingTipRecipientSetting)?;
         StoredTipRecipientSetting::try_from(row)
@@ -69,8 +59,9 @@ impl ProfileStore {
 
     pub(crate) async fn effective_tip_recipient(
         &self,
+        readers: &SqlitePool,
     ) -> Result<Option<TipRecipientProjection>, ProfileLoadError> {
-        let mut transaction = self.readers.begin().await?;
+        let mut transaction = readers.begin().await?;
         let setting = sqlx::query_as::<_, TipRecipientSettingRow>(
             "SELECT recipient_user_id, version, updated_at_ns \
              FROM site_tip_recipient WHERE singleton = 1",
@@ -119,32 +110,18 @@ impl ProfileStore {
 
     pub(crate) async fn update_profile(
         &self,
+        conn: &mut SqliteConnection,
         command: UpdateProfile,
-    ) -> Result<StoredUserProfile, ProfileMutationError> {
-        self.mutations
-            .send(
-                |respond_to| Mutation::UpdateProfile {
-                    command,
-                    respond_to,
-                },
-                ProfileCommandError::OutcomeUnknown,
-            )
-            .await
+    ) -> Result<StoredUserProfile, ProfileApplyError> {
+        apply_update_profile(conn, command).await
     }
 
     pub(crate) async fn set_tip_recipient(
         &self,
+        conn: &mut SqliteConnection,
         command: SetTipRecipient,
-    ) -> Result<StoredTipRecipientSetting, ProfileMutationError> {
-        self.mutations
-            .send(
-                |respond_to| Mutation::SetTipRecipient {
-                    command,
-                    respond_to,
-                },
-                ProfileCommandError::OutcomeUnknown,
-            )
-            .await
+    ) -> Result<StoredTipRecipientSetting, ProfileApplyError> {
+        apply_set_tip_recipient(conn, command).await
     }
 }
 
@@ -363,24 +340,19 @@ impl ProfileCommandFingerprint {
     }
 }
 
-pub(crate) type UpdateProfileResult = Result<StoredUserProfile, ProfileCommandError>;
-pub(crate) type SetTipRecipientResult = Result<StoredTipRecipientSetting, ProfileCommandError>;
-
-pub(crate) async fn apply_update_profile(
-    transaction: &mut Transaction<'_, Sqlite>,
+async fn apply_update_profile(
+    conn: &mut SqliteConnection,
     command: UpdateProfile,
 ) -> Result<StoredUserProfile, ProfileApplyError> {
     let action = ProfileMutationAction::PutUserProfile;
     let fingerprint = command.fingerprint();
-    if let Some(result) =
-        replay_profile_update(transaction, &command.audit, action, fingerprint).await?
-    {
+    if let Some(result) = replay_profile_update(conn, &command.audit, action, fingerprint).await? {
         return Ok(result);
     }
     require_profile_actor(&command.audit, command.user_id)?;
     map_auth_apply(
         require_principal_scope(
-            transaction,
+            conn,
             &command.audit.principal,
             AdminScope::ProfileManage,
             command.occurred_at,
@@ -391,7 +363,7 @@ pub(crate) async fn apply_update_profile(
     let current: Option<(i64, i64)> =
         sqlx::query_as("SELECT version, updated_at_ns FROM user_profiles WHERE user_id = ?")
             .bind(command.user_id.as_uuid().as_bytes().as_slice())
-            .fetch_optional(&mut **transaction)
+            .fetch_optional(&mut *conn)
             .await?;
     let version = match (current, command.precondition) {
         (None, ProfilePrecondition::Create) => {
@@ -439,7 +411,7 @@ pub(crate) async fn apply_update_profile(
             .bind(command.tips_enabled)
             .bind(version_i64)
             .bind(updated_at_ns)
-            .execute(&mut **transaction)
+            .execute(&mut *conn)
             .await?;
         }
         Some((current, _)) => {
@@ -456,7 +428,7 @@ pub(crate) async fn apply_update_profile(
             .bind(updated_at_ns)
             .bind(command.user_id.as_uuid().as_bytes().as_slice())
             .bind(current)
-            .execute(&mut **transaction)
+            .execute(&mut *conn)
             .await?;
             require_one_row(result.rows_affected())?;
         }
@@ -475,12 +447,12 @@ pub(crate) async fn apply_update_profile(
             "SELECT recipient_user_id, version, updated_at_ns \
              FROM site_tip_recipient WHERE singleton = 1",
         )
-        .fetch_one(&mut **transaction)
+        .fetch_one(&mut *conn)
         .await?;
         if setting.recipient_user_id.is_none() {
             map_auth_apply(
                 require_principal_scope(
-                    transaction,
+                    conn,
                     &command.audit.principal,
                     AdminScope::LightningManage,
                     command.occurred_at,
@@ -501,7 +473,7 @@ pub(crate) async fn apply_update_profile(
             .bind(i64::from(next_version))
             .bind(updated_at_ns)
             .bind(setting.version)
-            .execute(&mut **transaction)
+            .execute(&mut *conn)
             .await?;
             require_one_row(selected.rows_affected())?;
         }
@@ -516,7 +488,7 @@ pub(crate) async fn apply_update_profile(
         updated_at: command.occurred_at.to_offset(UtcOffset::UTC),
     };
     complete_profile_update(
-        transaction,
+        conn,
         &command.audit,
         command.occurred_at,
         action,
@@ -527,21 +499,21 @@ pub(crate) async fn apply_update_profile(
     Ok(result)
 }
 
-pub(crate) async fn apply_set_tip_recipient(
-    transaction: &mut Transaction<'_, Sqlite>,
+async fn apply_set_tip_recipient(
+    conn: &mut SqliteConnection,
     command: SetTipRecipient,
 ) -> Result<StoredTipRecipientSetting, ProfileApplyError> {
     let action = ProfileMutationAction::ReplaceTipRecipient;
     let fingerprint = command.fingerprint();
     if let Some(result) =
-        replay_tip_recipient_update(transaction, &command.audit, action, fingerprint).await?
+        replay_tip_recipient_update(conn, &command.audit, action, fingerprint).await?
     {
         return Ok(result);
     }
     require_runtime_actor(&command.audit)?;
     map_auth_apply(
         require_principal_scope(
-            transaction,
+            conn,
             &command.audit.principal,
             AdminScope::LightningManage,
             command.occurred_at,
@@ -553,7 +525,7 @@ pub(crate) async fn apply_set_tip_recipient(
         let exists: bool =
             sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE user_id = ?)")
                 .bind(user_id.as_uuid().as_bytes().as_slice())
-                .fetch_one(&mut **transaction)
+                .fetch_one(&mut *conn)
                 .await?;
         if !exists {
             return Err(ProfileCommandError::NotFound.into());
@@ -562,7 +534,7 @@ pub(crate) async fn apply_set_tip_recipient(
 
     let current: Option<(i64, i64)> =
         sqlx::query_as("SELECT version, updated_at_ns FROM site_tip_recipient WHERE singleton = 1")
-            .fetch_optional(&mut **transaction)
+            .fetch_optional(&mut *conn)
             .await?;
     let (current, current_updated_at_ns) = current.ok_or(ProfileApplyError::CorruptStoredState)?;
     let current_version =
@@ -587,7 +559,7 @@ pub(crate) async fn apply_set_tip_recipient(
     .bind(i64::from(version))
     .bind(updated_at_ns)
     .bind(current)
-    .execute(&mut **transaction)
+    .execute(&mut *conn)
     .await?;
     require_one_row(result.rows_affected())?;
 
@@ -597,7 +569,7 @@ pub(crate) async fn apply_set_tip_recipient(
         updated_at: command.occurred_at.to_offset(UtcOffset::UTC),
     };
     complete_tip_recipient_update(
-        transaction,
+        conn,
         &command.audit,
         command.occurred_at,
         action,
@@ -609,12 +581,12 @@ pub(crate) async fn apply_set_tip_recipient(
 }
 
 async fn replay_profile_update(
-    transaction: &mut Transaction<'_, Sqlite>,
+    conn: &mut SqliteConnection,
     audit: &MutationAuditContext,
     action: ProfileMutationAction,
     fingerprint: ProfileCommandFingerprint,
 ) -> Result<Option<StoredUserProfile>, ProfileApplyError> {
-    let Some(row) = load_profile_receipt(transaction, audit).await? else {
+    let Some(row) = load_profile_receipt(conn, audit).await? else {
         return Ok(None);
     };
     validate_receipt_binding(&row, audit, action, fingerprint)?;
@@ -622,12 +594,12 @@ async fn replay_profile_update(
 }
 
 async fn replay_tip_recipient_update(
-    transaction: &mut Transaction<'_, Sqlite>,
+    conn: &mut SqliteConnection,
     audit: &MutationAuditContext,
     action: ProfileMutationAction,
     fingerprint: ProfileCommandFingerprint,
 ) -> Result<Option<StoredTipRecipientSetting>, ProfileApplyError> {
-    let Some(row) = load_profile_receipt(transaction, audit).await? else {
+    let Some(row) = load_profile_receipt(conn, audit).await? else {
         return Ok(None);
     };
     validate_receipt_binding(&row, audit, action, fingerprint)?;
@@ -635,7 +607,7 @@ async fn replay_tip_recipient_update(
 }
 
 async fn load_profile_receipt(
-    transaction: &mut Transaction<'_, Sqlite>,
+    conn: &mut SqliteConnection,
     audit: &MutationAuditContext,
 ) -> Result<Option<ProfileMutationReceiptRow>, ProfileApplyError> {
     Ok(sqlx::query_as::<_, ProfileMutationReceiptRow>(
@@ -652,7 +624,7 @@ async fn load_profile_receipt(
          WHERE audit.idempotency_key = ?",
     )
     .bind(audit.idempotency_key.0.as_bytes().as_slice())
-    .fetch_optional(&mut **transaction)
+    .fetch_optional(&mut *conn)
     .await?)
 }
 
@@ -696,14 +668,14 @@ fn validate_receipt_binding(
 }
 
 async fn complete_profile_update(
-    transaction: &mut Transaction<'_, Sqlite>,
+    conn: &mut SqliteConnection,
     audit: &MutationAuditContext,
     occurred_at: OffsetDateTime,
     action: ProfileMutationAction,
     fingerprint: ProfileCommandFingerprint,
     result: &StoredUserProfile,
 ) -> Result<(), ProfileApplyError> {
-    map_auth_apply(append_success_audit(transaction, audit, occurred_at, action.as_str()).await)?;
+    map_auth_apply(append_success_audit(conn, audit, occurred_at, action.as_str()).await)?;
     let insertion = sqlx::query(
         "INSERT INTO admin_profile_mutation_receipts (\
             idempotency_key, audit_event_id, command_fingerprint, result_kind, profile_user_id, \
@@ -725,20 +697,20 @@ async fn complete_profile_update(
     .bind(result.tips_enabled)
     .bind(i64::from(result.version))
     .bind(command_timestamp(result.updated_at)?)
-    .execute(&mut **transaction)
+    .execute(&mut *conn)
     .await;
     map_receipt_insertion(insertion)
 }
 
 async fn complete_tip_recipient_update(
-    transaction: &mut Transaction<'_, Sqlite>,
+    conn: &mut SqliteConnection,
     audit: &MutationAuditContext,
     occurred_at: OffsetDateTime,
     action: ProfileMutationAction,
     fingerprint: ProfileCommandFingerprint,
     result: &StoredTipRecipientSetting,
 ) -> Result<(), ProfileApplyError> {
-    map_auth_apply(append_success_audit(transaction, audit, occurred_at, action.as_str()).await)?;
+    map_auth_apply(append_success_audit(conn, audit, occurred_at, action.as_str()).await)?;
     let insertion = sqlx::query(
         "INSERT INTO admin_profile_mutation_receipts (\
             idempotency_key, audit_event_id, command_fingerprint, result_kind, profile_user_id, \
@@ -756,7 +728,7 @@ async fn complete_tip_recipient_update(
     )
     .bind(i64::from(result.version))
     .bind(command_timestamp(result.updated_at)?)
-    .execute(&mut **transaction)
+    .execute(&mut *conn)
     .await;
     map_receipt_insertion(insertion)
 }
@@ -1023,14 +995,6 @@ pub(crate) enum ProfileLoadError {
     LnurlEncoding(#[source] bech32::EncodeError),
 }
 
-#[derive(Debug, Error)]
-pub(crate) enum ProfileMutationError {
-    #[error(transparent)]
-    Admission(#[from] DatabaseAdmissionError),
-    #[error(transparent)]
-    Command(#[from] ProfileCommandError),
-}
-
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 pub(crate) enum ProfileCommandError {
     #[error("the profile resource does not exist")]
@@ -1079,7 +1043,7 @@ mod tests {
             DatabaseBusyTimeout, DatabaseConfigurationView, DatabaseReadPoolSize,
             DatabaseWriterQueueCapacity,
         },
-        database::{self, store::DatabaseStore},
+        database::{self, DatabaseStore, ProfileMutationError},
         domain::auth::{NostrPublicKey, store as auth_store},
     };
 
@@ -1111,8 +1075,7 @@ mod tests {
         async fn start() -> Self {
             let root = tempfile::tempdir().unwrap();
             let path = root.path().join("state/maincopy.db");
-            let database = database::bootstrap(configuration(&path)).await.unwrap();
-            let (store, writer) = database.into_store(16);
+            let (store, writer) = database::open(configuration(&path)).await.unwrap();
             let shutdown = CancellationToken::new();
             let task_shutdown = shutdown.clone();
             let writer = tokio::spawn(async move {
@@ -1176,8 +1139,7 @@ mod tests {
             writer.await.unwrap();
 
             let path = root.path().join("state/maincopy.db");
-            let database = database::bootstrap(configuration(&path)).await.unwrap();
-            let (store, writer) = database.into_store(16);
+            let (store, writer) = database::open(configuration(&path)).await.unwrap();
             let shutdown = CancellationToken::new();
             let task_shutdown = shutdown.clone();
             let writer = tokio::spawn(async move {
@@ -2093,10 +2055,12 @@ mod tests {
         let Some(path) = std::env::var_os(PROFILE_CRASH_DATABASE_ENV) else {
             return;
         };
-        let database = database::bootstrap(configuration(&PathBuf::from(path)))
-            .await
-            .unwrap();
-        let (store, writer) = database.into_store(1);
+        let (store, writer) = database::open(DatabaseConfigurationView {
+            writer_queue_capacity: DatabaseWriterQueueCapacity::new(1).unwrap(),
+            ..configuration(&PathBuf::from(path))
+        })
+        .await
+        .unwrap();
         let _writer = tokio::spawn(writer.run(CancellationToken::new()));
         let response = store
             .profiles
@@ -2124,8 +2088,10 @@ mod tests {
 
             run_profile_crash_process(&path, crash_point);
 
-            let reopened = database::bootstrap(configuration(&path)).await.unwrap();
-            reopened.close().await.unwrap();
+            let (reopened_store, reopened_writer) =
+                database::open(configuration(&path)).await.unwrap();
+            drop(reopened_store);
+            reopened_writer.close().await.unwrap();
             let mut connection = SqliteConnection::connect(path.to_str().unwrap())
                 .await
                 .unwrap();
@@ -2142,8 +2108,12 @@ mod tests {
             assert_eq!(receipt_count, committed_rows);
             connection.close().await.unwrap();
 
-            let reopened = database::bootstrap(configuration(&path)).await.unwrap();
-            let (store, writer) = reopened.into_store(1);
+            let (store, writer) = database::open(DatabaseConfigurationView {
+                writer_queue_capacity: DatabaseWriterQueueCapacity::new(1).unwrap(),
+                ..configuration(&path)
+            })
+            .await
+            .unwrap();
             let shutdown = CancellationToken::new();
             let task_shutdown = shutdown.clone();
             let writer = tokio::spawn(async move { writer.run(task_shutdown).await.unwrap() });

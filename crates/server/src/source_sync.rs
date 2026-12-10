@@ -29,7 +29,7 @@ use crate::{
     content_sync::{
         ContentCandidatePreparationError, PreparedContentCandidate, prepare_immutable_candidate,
     },
-    database::store::DatabaseMutationError,
+    database::{DatabaseMutationError, SourceStore},
     domain::{
         auth::store::MutationAuditContext,
         publication::{
@@ -43,8 +43,8 @@ use crate::{
             store::{
                 AdvanceSourceSync, ApplyManagedSourceCatalog, BeginSourceReconfiguration,
                 BeginSourceSync, BeginSourceSyncResult, FinishSourceSync, InstalledSource,
-                SourceLoadError, SourceStore, SourceSyncCompletion, SourceSyncProgress,
-                SourceSyncRequest, StoredSourceSync,
+                SourceLoadError, SourceSyncCompletion, SourceSyncProgress, SourceSyncRequest,
+                StoredSourceSync,
             },
         },
     },

@@ -22,6 +22,7 @@ use crate::{
         request_id::RequestId,
         ui::{self as admin_ui, PageKind},
     },
+    database::ReleaseMutationError,
     render::render_bound_post_preview,
 };
 
@@ -34,8 +35,7 @@ use super::{
     },
     admin::activation_error,
     store::{
-        ChangeRelease, ReleaseChange, ReleaseCommandError, ReleaseMutationError,
-        SchedulePublicationLookupError, SiteHead,
+        ChangeRelease, ReleaseChange, ReleaseCommandError, SchedulePublicationLookupError, SiteHead,
     },
     web::application_asset_response,
 };
@@ -1338,15 +1338,12 @@ mod workflow_tests {
             DatabaseWriterQueueCapacity,
         },
         content_fixtures::{content_tree, post, publication},
-        database,
-        domain::{
-            profile::ProfileStore,
-            publication::{
-                PublicLedgerProjection,
-                activation::{PublicationCoordinator, PublicationCoordinatorHandle},
-                store::{InstallStartupSnapshot, ObservedPostRevision, PublicationStore},
-                web as publication_web,
-            },
+        database::{self, ProfileStore, PublicationStore},
+        domain::publication::{
+            PublicLedgerProjection,
+            activation::{PublicationCoordinator, PublicationCoordinatorHandle},
+            store::{InstallStartupSnapshot, ObservedPostRevision},
+            web as publication_web,
         },
         frontend_assets::embedded_manifest,
         render::{
@@ -2302,10 +2299,9 @@ mod workflow_tests {
         assert_eq!(runtime.coordinator.releases(None).await.unwrap().len(), 2);
         let root = runtime.close().await;
         let database_path = root.path().join("state/maincopy.db");
-        let database = database::bootstrap(database_configuration(&database_path))
+        let (store, writer) = database::open(database_configuration(&database_path))
             .await
             .unwrap();
-        let (store, writer) = database.into_store(8);
         let shutdown = CancellationToken::new();
         let writer_shutdown = shutdown.clone();
         let task = tokio::spawn(async move {
@@ -2641,10 +2637,9 @@ mod workflow_tests {
 
         let root = tempfile::tempdir().unwrap();
         let database_path = root.path().join("state/maincopy.db");
-        let database = database::bootstrap(database_configuration(&database_path))
+        let (store, writer) = database::open(database_configuration(&database_path))
             .await
             .unwrap();
-        let (store, writer) = database.into_store(16);
         let writer_shutdown = CancellationToken::new();
         let writer_cancellation = writer_shutdown.clone();
         let writer_task = tokio::spawn(async move {

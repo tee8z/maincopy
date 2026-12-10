@@ -1,6 +1,6 @@
 //! Persist settings and their admission policy in one writer transaction.
 
-use sqlx::{Row as _, Sqlite, SqlitePool, Transaction, sqlite::SqliteRow};
+use sqlx::{Row as _, SqliteConnection, SqlitePool, sqlite::SqliteRow};
 use time::OffsetDateTime;
 
 use super::{SettingsActivation, StoredMailSettings, UpdateMailSettings};
@@ -21,7 +21,7 @@ use crate::{
 const ACTION: &str = "mail.settings.update";
 const MAX_RECEIPTS: i64 = 10_000;
 
-pub(in crate::domain::mail) async fn load(
+pub(crate) async fn load(
     readers: &SqlitePool,
 ) -> Result<Option<StoredMailSettings>, SubscriberLoadError> {
     // Bound copies even if a damaged database bypassed its schema constraints.
@@ -100,12 +100,12 @@ fn fingerprint(command: &UpdateMailSettings) -> [u8; 32] {
 }
 
 async fn replay(
-    transaction: &mut Transaction<'_, Sqlite>,
+    conn: &mut SqliteConnection,
     command: &UpdateMailSettings,
     fingerprint: [u8; 32],
 ) -> Result<Option<u64>, SubscriberApplyError> {
     let row = sqlx::query("SELECT audit.principal_kind,audit.actor_user_id,audit.session_id,audit.agent_credential_id,audit.action,audit.outcome,receipt.command_fingerprint,receipt.version FROM admin_audit_events AS audit LEFT JOIN mail_settings_receipts AS receipt ON receipt.audit_event_id=audit.audit_event_id WHERE audit.idempotency_key=?")
-        .bind(command.audit.idempotency_key.0.as_bytes().as_slice()).fetch_optional(&mut **transaction).await?;
+        .bind(command.audit.idempotency_key.0.as_bytes().as_slice()).fetch_optional(&mut *conn).await?;
     let Some(row) = row else {
         return Ok(None);
     };
@@ -129,20 +129,20 @@ async fn replay(
 }
 
 pub(crate) async fn update(
-    transaction: &mut Transaction<'_, Sqlite>,
+    conn: &mut SqliteConnection,
     command: UpdateMailSettings,
     executed_at: OffsetDateTime,
 ) -> Result<u64, SubscriberApplyError> {
     let fingerprint = fingerprint(&command);
-    if let Some(version) = replay(transaction, &command, fingerprint).await? {
+    if let Some(version) = replay(conn, &command, fingerprint).await? {
         return Ok(version);
     }
-    require_fresh_browser_owner(transaction, &command.audit.principal, executed_at)
+    require_fresh_browser_owner(conn, &command.audit.principal, executed_at)
         .await
         .map_err(auth_error)?;
     let current: Option<i64> =
         sqlx::query_scalar("SELECT version FROM mail_settings WHERE singleton=1")
-            .fetch_optional(&mut **transaction)
+            .fetch_optional(&mut *conn)
             .await?;
     if current.unwrap_or(0)
         != i64::try_from(command.expected_version)
@@ -150,9 +150,9 @@ pub(crate) async fn update(
     {
         return Err(SubscriberCommandError::StaleVersion.into());
     }
-    validate_activation(transaction, &command).await?;
+    validate_activation(conn, &command).await?;
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM mail_settings_receipts")
-        .fetch_one(&mut **transaction)
+        .fetch_one(&mut *conn)
         .await?;
     if count >= MAX_RECEIPTS {
         return Err(SubscriberCommandError::Capacity.into());
@@ -161,20 +161,20 @@ pub(crate) async fn update(
         .unwrap_or(0)
         .checked_add(1)
         .ok_or(SubscriberCommandError::Capacity)?;
-    persist(transaction, &command, version).await?;
-    apply_activation(transaction, &command, executed_at).await?;
-    append_success_audit(transaction, &command.audit, executed_at, ACTION)
+    persist(conn, &command, version).await?;
+    apply_activation(conn, &command, executed_at).await?;
+    append_success_audit(conn, &command.audit, executed_at, ACTION)
         .await
         .map_err(auth_error)?;
     sqlx::query("INSERT INTO mail_settings_receipts(idempotency_key,audit_event_id,command_fingerprint,version) VALUES(?,?,?,?)")
         .bind(command.audit.idempotency_key.0.as_bytes().as_slice())
         .bind(command.audit.audit_event_id.as_uuid().as_bytes().as_slice())
-        .bind(fingerprint.as_slice()).bind(version).execute(&mut **transaction).await?;
+        .bind(fingerprint.as_slice()).bind(version).execute(&mut *conn).await?;
     Ok(version as u64)
 }
 
 async fn persist(
-    transaction: &mut Transaction<'_, Sqlite>,
+    conn: &mut SqliteConnection,
     command: &UpdateMailSettings,
     version: i64,
 ) -> Result<(), SubscriberApplyError> {
@@ -183,12 +183,12 @@ async fn persist(
     sqlx::query("INSERT INTO mail_settings(singleton,version,mode,operator_name,postal_address,purpose,privacy_url,contact_address) VALUES(1,?,?,?,?,?,?,?) ON CONFLICT(singleton) DO UPDATE SET version=excluded.version,mode=excluded.mode,operator_name=excluded.operator_name,postal_address=excluded.postal_address,purpose=excluded.purpose,privacy_url=excluded.privacy_url,contact_address=excluded.contact_address")
         .bind(version).bind(mode_name(policy.mode)).bind(policy.operator_name).bind(policy.postal_address)
         .bind(policy.purpose).bind(policy.privacy_url.as_str()).bind(policy.contact_address.as_str())
-        .execute(&mut **transaction).await?;
+        .execute(&mut *conn).await?;
     Ok(())
 }
 
 async fn validate_activation(
-    transaction: &mut Transaction<'_, Sqlite>,
+    conn: &mut SqliteConnection,
     command: &UpdateMailSettings,
 ) -> Result<(), SubscriberApplyError> {
     match &command.activation {
@@ -196,7 +196,7 @@ async fn validate_activation(
             let enabled: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM mail_control_state WHERE mode='enabled')",
             )
-            .fetch_one(&mut **transaction)
+            .fetch_one(&mut *conn)
             .await?;
             if enabled
                 || command.settings.view().subscriptions.view().mode != SubscriptionMode::Paused
@@ -209,7 +209,7 @@ async fn validate_activation(
             expected_binding,
             ..
         } => {
-            let control = sqlx::query("SELECT configuration_binding,control_version FROM mail_control_state WHERE singleton=1").fetch_optional(&mut **transaction).await?.ok_or(SubscriberCommandError::ControlsUnavailable)?;
+            let control = sqlx::query("SELECT configuration_binding,control_version FROM mail_control_state WHERE singleton=1").fetch_optional(&mut *conn).await?.ok_or(SubscriberCommandError::ControlsUnavailable)?;
             if control.try_get::<Option<&[u8]>, _>("configuration_binding")?
                 != Some(expected_binding.as_slice())
             {
@@ -226,7 +226,7 @@ async fn validate_activation(
 }
 
 async fn apply_activation(
-    transaction: &mut Transaction<'_, Sqlite>,
+    conn: &mut SqliteConnection,
     command: &UpdateMailSettings,
     executed_at: OffsetDateTime,
 ) -> Result<(), SubscriberApplyError> {
@@ -239,7 +239,7 @@ async fn apply_activation(
     };
     let view = command.settings.view();
     set_policy(
-        transaction,
+        conn,
         SubscriberPolicy {
             configuration_binding: *configuration_binding,
             mode: match view.subscriptions.view().mode {

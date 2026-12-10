@@ -196,8 +196,17 @@ impl DatabaseMetrics {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn observe_transaction(&self, elapsed: Duration, outcome: TransactionOutcome) {
+        self.observe_transaction_duration(elapsed);
+        self.observe_transaction_outcome(outcome);
+    }
+
+    pub(crate) fn observe_transaction_duration(&self, elapsed: Duration) {
         self.transaction_seconds.observe(elapsed.as_secs_f64());
+    }
+
+    pub(crate) fn observe_transaction_outcome(&self, outcome: TransactionOutcome) {
         self.transactions
             .with_label_values(&[outcome.as_str()])
             .inc();

@@ -8,12 +8,9 @@ use std::sync::Arc;
 use super::{
     config::{NewsletterSettings, SesMailConfiguration, SubscriptionMode},
     ses::SesCredentials,
-    subscriber::{
-        SubscriberMode, SubscriberPolicy,
-        store::{SubscriberLoadError, SubscriberStore},
-    },
+    subscriber::{SubscriberMode, SubscriberPolicy, store::SubscriberLoadError},
 };
-use crate::domain::auth::store::MutationAuditContext;
+use crate::{database::SubscriberStore, domain::auth::store::MutationAuditContext};
 
 #[derive(Clone)]
 pub(crate) struct MailSettingsSource {

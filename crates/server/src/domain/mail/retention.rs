@@ -7,8 +7,7 @@ use thiserror::Error;
 use tokio::time::{Instant, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 
-use super::subscriber::store::{SubscriberMutationError, SubscriberStore};
-use crate::database::store::DatabaseAdmissionError;
+use crate::database::{DatabaseAdmissionError, SubscriberMutationError, SubscriberStore};
 
 pub(crate) struct MailRetention {
     subscribers: SubscriberStore,

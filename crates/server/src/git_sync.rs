@@ -1812,7 +1812,7 @@ mod tests {
             DatabaseWriterQueueCapacity, SecretFileReference,
         },
         content_sync::PreparedContentCandidate,
-        database::{self, store::DatabaseStore},
+        database::{self, DatabaseStore, SourceStore},
         domain::{
             auth::{
                 NostrPublicKey,
@@ -1831,10 +1831,7 @@ mod tests {
             },
             source::{
                 ManagedSourceConfigurationInput,
-                store::{
-                    PutSourceConfiguration, SourceStore, StoredSourceConfiguration,
-                    StoredSourceSync,
-                },
+                store::{PutSourceConfiguration, StoredSourceConfiguration, StoredSourceSync},
             },
         },
         frontend_assets::embedded_manifest,
@@ -1942,10 +1939,9 @@ mod tests {
 
             let state = root.path().join("state");
             let database_path = state.join("maincopy.db");
-            let database = database::bootstrap(database_configuration(&database_path))
+            let (store, writer) = database::open(database_configuration(&database_path))
                 .await
                 .unwrap();
-            let (store, writer) = database.into_store(16);
             let writer_shutdown = CancellationToken::new();
             let task_shutdown = writer_shutdown.clone();
             let writer_task = tokio::spawn(async move {
