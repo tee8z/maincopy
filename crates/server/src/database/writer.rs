@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 
-use sole_writer::{WriteError, WriteOutcome, WriterObserver};
+use sole_writer::{CheckpointMode, WriteError, WriteOutcome, WriterObserver};
 #[cfg(test)]
 use sqlx::SqliteConnection;
 use thiserror::Error;
@@ -116,7 +116,6 @@ pub(super) struct MetricsObserver {
     active_writes: Arc<AtomicUsize>,
     fatal: Arc<FatalState>,
     closed: Arc<AtomicBool>,
-    suppress_tx_metrics: Arc<AtomicBool>,
 }
 
 impl MetricsObserver {
@@ -125,14 +124,12 @@ impl MetricsObserver {
         active_writes: Arc<AtomicUsize>,
         fatal: Arc<FatalState>,
         closed: Arc<AtomicBool>,
-        suppress_tx_metrics: Arc<AtomicBool>,
     ) -> Self {
         Self {
             metrics,
             active_writes,
             fatal,
             closed,
-            suppress_tx_metrics,
         }
     }
 }
@@ -154,9 +151,6 @@ impl WriterObserver for MetricsObserver {
     }
 
     fn on_outcome(&self, outcome: WriteOutcome) {
-        if self.suppress_tx_metrics.load(Ordering::Acquire) {
-            return;
-        }
         match outcome {
             WriteOutcome::Committed => {
                 self.metrics
@@ -183,9 +177,6 @@ impl WriterObserver for MetricsObserver {
     }
 
     fn on_duration(&self, elapsed: Duration) {
-        if self.suppress_tx_metrics.swap(false, Ordering::AcqRel) {
-            return;
-        }
         self.metrics.observe_transaction_duration(elapsed);
     }
 }
@@ -215,7 +206,6 @@ pub(crate) struct DatabaseWriter {
     ownership_lock: OwnershipLock,
     metrics: DatabaseMetrics,
     fatal: Arc<FatalState>,
-    suppress_tx_metrics: Arc<AtomicBool>,
 }
 
 impl DatabaseWriter {
@@ -226,7 +216,6 @@ impl DatabaseWriter {
         metrics: DatabaseMetrics,
         fatal: Arc<FatalState>,
         closed: Arc<AtomicBool>,
-        suppress_tx_metrics: Arc<AtomicBool>,
     ) -> Self {
         Self {
             closed: CloseOnDrop(closed),
@@ -235,7 +224,6 @@ impl DatabaseWriter {
             ownership_lock,
             metrics,
             fatal,
-            suppress_tx_metrics,
         }
     }
 
@@ -247,7 +235,6 @@ impl DatabaseWriter {
             mut ownership_lock,
             metrics,
             fatal,
-            suppress_tx_metrics,
         } = self;
 
         metrics.writer_up.set(1);
@@ -284,8 +271,7 @@ impl DatabaseWriter {
                     break result;
                 }
                 _ = checkpoint.tick() => {
-                    let checkpoint_future =
-                        checkpoint_database(&db, &metrics, &suppress_tx_metrics);
+                    let checkpoint_future = checkpoint_database(&db, &metrics);
                     tokio::select! {
                         biased;
                         () = shutdown.cancelled() => {
@@ -379,7 +365,7 @@ impl DatabaseWriter {
 
     #[cfg(test)]
     async fn checkpoint(&self) -> Result<(), DatabaseWriterError> {
-        checkpoint_database(&self.db, &self.metrics, &self.suppress_tx_metrics).await
+        checkpoint_database(&self.db, &self.metrics).await
     }
 
     #[cfg(all(test, unix))]
@@ -388,21 +374,9 @@ impl DatabaseWriter {
     }
 }
 
-enum CheckpointWriteError {
-    Sqlx(sqlx::Error),
-    Write(WriteError),
-}
-
-impl From<WriteError> for CheckpointWriteError {
-    fn from(error: WriteError) -> Self {
-        Self::Write(error)
-    }
-}
-
 async fn checkpoint_database(
     db: &Weak<LiveDb>,
     metrics: &DatabaseMetrics,
-    suppress_tx_metrics: &Arc<AtomicBool>,
 ) -> Result<(), DatabaseWriterError> {
     let Some(live) = db.upgrade() else {
         return Ok(());
@@ -410,43 +384,23 @@ async fn checkpoint_database(
     if live.is_closed() {
         return Ok(());
     }
-    let live_for_write = Arc::clone(&live);
-    let suppress = Arc::clone(suppress_tx_metrics);
-    let result: Result<(i64, i64, i64), CheckpointWriteError> = live
-        .db
-        .write(move |conn, _now| {
-            Box::pin(async move {
-                // `sole-writer` runs one command at a time and calls `on_outcome`
-                // followed by `on_duration`, which clears this flag before the
-                // next command executes.
-                suppress.store(true, Ordering::Release);
-                if live_for_write.is_closed() {
-                    return Err(CheckpointWriteError::Write(WriteError::Unavailable));
-                }
-                sqlx::query_as::<_, (i64, i64, i64)>("PRAGMA wal_checkpoint(PASSIVE)")
-                    .fetch_one(conn)
-                    .await
-                    .map_err(CheckpointWriteError::Sqlx)
-            })
-        })
-        .await;
-    match result {
-        Ok(row) => record_checkpoint_result(Ok(row), metrics),
-        Err(CheckpointWriteError::Sqlx(source)) => record_checkpoint_result(Err(source), metrics),
-        Err(CheckpointWriteError::Write(WriteError::Unavailable)) => {
+    match live.db.checkpoint(CheckpointMode::Passive).await {
+        Ok(report) => record_checkpoint_result(
+            Ok((report.busy, report.log_frames, report.checkpointed_frames)),
+            metrics,
+        ),
+        Err(WriteError::Unavailable) => {
             if !live.is_closed() {
                 metrics.observe_checkpoint(CheckpointOutcome::Busy);
             }
             Ok(())
         }
-        Err(CheckpointWriteError::Write(WriteError::OutcomeUnknown)) => {
+        Err(WriteError::OutcomeUnknown) => {
             metrics.observe_checkpoint(CheckpointOutcome::Busy);
             Ok(())
         }
-        Err(CheckpointWriteError::Write(WriteError::Database(source))) => {
-            record_checkpoint_result(Err(source), metrics)
-        }
-        Err(CheckpointWriteError::Write(WriteError::Invariant(message))) => {
+        Err(WriteError::Database(source)) => record_checkpoint_result(Err(source), metrics),
+        Err(WriteError::Invariant(message)) => {
             metrics.observe_checkpoint(CheckpointOutcome::Failed);
             Err(DatabaseWriterError::Checkpoint {
                 source: sqlx::Error::Protocol(message.to_owned()),
