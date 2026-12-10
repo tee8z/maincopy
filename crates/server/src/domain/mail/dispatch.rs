@@ -19,17 +19,19 @@ use super::{
     ses::{EmailMessage, SendOutcome, SesClient, SesError},
     settings::EffectiveMailSettings,
     store::{
-        CampaignCommandError, CampaignLoadError, CampaignMutationError, CampaignStore,
-        ClaimCampaign, FinishCampaign, FinishIntent, RenewCampaignClaim,
+        CampaignCommandError, CampaignLoadError, ClaimCampaign, FinishCampaign, FinishIntent,
+        RenewCampaignClaim,
     },
     subscriber::{
         AdmitCampaignRecipient, ClaimConfirmation, ConfirmationHandle, DeliveryAdmission,
         DeliveryAttempt, FinishAttempt, SubmissionOutcome, SubscriberCommandError,
-        SubscriberDigest,
-        store::{SubscriberLoadError, SubscriberMutationError, SubscriberStore},
+        SubscriberDigest, store::SubscriberLoadError,
     },
 };
-use crate::database::store::DatabaseAdmissionError;
+use crate::database::{
+    CampaignMutationError, CampaignStore, DatabaseAdmissionError, SubscriberMutationError,
+    SubscriberStore,
+};
 
 const LEASE_SECONDS: u32 = 300;
 const RENEW_BEFORE_SECONDS: i64 = 120;

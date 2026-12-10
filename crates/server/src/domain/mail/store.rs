@@ -1,10 +1,9 @@
-//! Sole-writer campaign transitions and bounded, validated public-content reads.
+//! Pure SQL campaign queries, transitions, and bounded public-content reads.
 
 use super::subscriber::store as subscriber_store;
-use sqlx::{FromRow, QueryBuilder, Sqlite, SqlitePool, Transaction};
+use sqlx::{FromRow, QueryBuilder, SqliteConnection, SqlitePool};
 use thiserror::Error;
 use time::OffsetDateTime;
-use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use super::campaign::{
@@ -14,10 +13,7 @@ use super::campaign::{
     MAX_CLAIM_SECONDS,
 };
 use crate::{
-    database::{
-        fingerprint::CommandFingerprintBuilder,
-        store::{DatabaseAdmissionError, DatabaseCommandError, Mutation, MutationSender},
-    },
+    database::{DatabaseCommandError, fingerprint::CommandFingerprintBuilder},
     domain::{
         auth::store::{
             AuthApplyError, AuthCommandError, MutationAuditContext, append_success_audit,
@@ -33,22 +29,13 @@ use crate::{
 const SELECT_CAMPAIGNS: &str = "SELECT campaign_id, version, state, CASE WHEN length(CAST(record AS BLOB)) <= 262144 THEN record END AS record FROM mail_campaigns";
 const MAX_PAGE_SIZE: usize = 100;
 
-#[derive(Clone)]
-pub(crate) struct CampaignStore {
-    readers: SqlitePool,
-    mutations: MutationSender,
-}
+#[derive(Clone, Default)]
+pub(crate) struct CampaignSql;
 
-impl CampaignStore {
-    pub(crate) const fn new(readers: SqlitePool, mutations: mpsc::Sender<Mutation>) -> Self {
-        Self {
-            readers,
-            mutations: MutationSender::new(mutations),
-        }
-    }
-
+impl CampaignSql {
     pub(crate) async fn campaign(
         &self,
+        readers: &SqlitePool,
         id: CampaignId,
     ) -> Result<Option<Campaign>, CampaignLoadError> {
         let mut query = QueryBuilder::new(SELECT_CAMPAIGNS);
@@ -57,24 +44,28 @@ impl CampaignStore {
             .push_bind(id.0.as_bytes().as_slice());
         query
             .build_query_as::<CampaignRow>()
-            .fetch_optional(&self.readers)
+            .fetch_optional(readers)
             .await?
             .map(CampaignRow::decode)
             .transpose()
     }
 
-    pub(crate) async fn active_campaign(&self) -> Result<Option<Campaign>, CampaignLoadError> {
+    pub(crate) async fn active_campaign(
+        &self,
+        readers: &SqlitePool,
+    ) -> Result<Option<Campaign>, CampaignLoadError> {
         let mut query = QueryBuilder::new(SELECT_CAMPAIGNS);
         query.push(" WHERE state IN ('draft','queued','claimed','cancelling') ORDER BY CASE state WHEN 'claimed' THEN 0 WHEN 'cancelling' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END, rowid LIMIT 1");
         let mut rows = query
             .build_query_as::<CampaignRow>()
-            .fetch_all(&self.readers)
+            .fetch_all(readers)
             .await?;
         rows.pop().map(CampaignRow::decode).transpose()
     }
 
     pub(crate) async fn list(
         &self,
+        readers: &SqlitePool,
         cursor: Option<CampaignId>,
         limit: usize,
     ) -> Result<CampaignPage, CampaignLoadError> {
@@ -92,7 +83,7 @@ impl CampaignStore {
             .push_bind((limit + 1) as i64);
         let rows = query
             .build_query_as::<CampaignRow>()
-            .fetch_all(&self.readers)
+            .fetch_all(readers)
             .await?;
         let mut items = rows
             .into_iter()
@@ -111,115 +102,69 @@ impl CampaignStore {
 
     pub(crate) async fn create_draft(
         &self,
+        conn: &mut SqliteConnection,
         command: CreateCampaign,
-    ) -> Result<Campaign, CampaignMutationError> {
-        self.mutations
-            .send(
-                |respond_to| Mutation::CreateMailCampaign {
-                    command,
-                    respond_to,
-                },
-                CampaignCommandError::OutcomeUnknown,
-            )
-            .await
+        now: OffsetDateTime,
+    ) -> Result<Campaign, CampaignApplyError> {
+        create_campaign(conn, command, now).await
     }
 
     pub(crate) async fn approve(
         &self,
+        conn: &mut SqliteConnection,
         command: ApproveCampaign,
-    ) -> Result<Campaign, CampaignMutationError> {
-        self.mutations
-            .send(
-                |respond_to| Mutation::ApproveMailCampaign {
-                    command,
-                    respond_to,
-                },
-                CampaignCommandError::OutcomeUnknown,
-            )
-            .await
+        now: OffsetDateTime,
+    ) -> Result<Campaign, CampaignApplyError> {
+        approve_campaign(conn, command, now).await
     }
 
     pub(crate) async fn cancel(
         &self,
+        conn: &mut SqliteConnection,
         command: CancelCampaign,
-    ) -> Result<Campaign, CampaignMutationError> {
-        self.mutations
-            .send(
-                |respond_to| Mutation::CancelMailCampaign {
-                    command,
-                    respond_to,
-                },
-                CampaignCommandError::OutcomeUnknown,
-            )
-            .await
+        now: OffsetDateTime,
+    ) -> Result<Campaign, CampaignApplyError> {
+        cancel_campaign(conn, command, now).await
     }
 
     pub(crate) async fn claim(
         &self,
+        conn: &mut SqliteConnection,
         command: ClaimCampaign,
-    ) -> Result<Option<Campaign>, CampaignMutationError> {
-        self.mutations
-            .send(
-                |respond_to| Mutation::ClaimMailCampaign {
-                    command,
-                    respond_to,
-                },
-                CampaignCommandError::OutcomeUnknown,
-            )
-            .await
+    ) -> Result<Option<Campaign>, CampaignApplyError> {
+        claim_campaign(conn, command).await
     }
 
     pub(crate) async fn finish(
         &self,
+        conn: &mut SqliteConnection,
         command: FinishCampaign,
-    ) -> Result<Campaign, CampaignMutationError> {
-        self.mutations
-            .send(
-                |respond_to| Mutation::FinishMailCampaign {
-                    command,
-                    respond_to,
-                },
-                CampaignCommandError::OutcomeUnknown,
-            )
-            .await
+    ) -> Result<Campaign, CampaignApplyError> {
+        finish_campaign(conn, command).await
     }
 
-    /// Renews worker custody, not permission to submit a recipient. The absolute
-    /// target keeps a repeated request stable; the writer checks its own clock.
     pub(crate) async fn renew_claim(
         &self,
+        conn: &mut SqliteConnection,
         command: RenewCampaignClaim,
-    ) -> Result<Campaign, CampaignMutationError> {
-        self.mutations
-            .send(
-                |respond_to| Mutation::RenewMailCampaignClaim {
-                    command,
-                    respond_to,
-                },
-                CampaignCommandError::OutcomeUnknown,
-            )
-            .await
+        now: OffsetDateTime,
+    ) -> Result<Campaign, CampaignApplyError> {
+        renew_campaign_claim(conn, command, now).await
     }
 
-    /// Call before starting a replacement worker. Never resume an old claim,
-    /// even when its lease has not expired and its last reply was lost.
     pub(crate) async fn quarantine_interrupted(
         &self,
+        conn: &mut SqliteConnection,
         now: OffsetDateTime,
-    ) -> Result<u64, CampaignMutationError> {
-        self.mutations
-            .send(
-                |respond_to| Mutation::QuarantineInterruptedMail { now, respond_to },
-                CampaignCommandError::OutcomeUnknown,
-            )
-            .await
+    ) -> Result<u64, CampaignApplyError> {
+        quarantine_interrupted_campaigns(conn, now).await
     }
 
-    pub(crate) async fn validate_all(&self) -> Result<(), CampaignLoadError> {
+    pub(crate) async fn validate_all(&self, readers: &SqlitePool) -> Result<(), CampaignLoadError> {
         let mut cursor = None;
         let mut count = 0;
         loop {
-            let page = self.list(cursor, MAX_PAGE_SIZE).await?;
+            let page = self.list(readers, cursor, MAX_PAGE_SIZE).await?;
             count += page.items.len();
             if count > MAX_CAMPAIGNS {
                 return Err(CampaignLoadError::CorruptStoredState);
@@ -337,14 +282,6 @@ pub(crate) enum CampaignCommandError {
     OutcomeUnknown,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
-pub(crate) enum CampaignMutationError {
-    #[error(transparent)]
-    Admission(#[from] DatabaseAdmissionError),
-    #[error(transparent)]
-    Command(#[from] CampaignCommandError),
-}
-
 #[derive(Debug, Error)]
 pub(crate) enum CampaignApplyError {
     #[error(transparent)]
@@ -445,7 +382,7 @@ fn auth_error(error: AuthApplyError) -> CampaignApplyError {
 }
 
 async fn load(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     id: CampaignId,
 ) -> Result<Campaign, CampaignApplyError> {
     let mut query = QueryBuilder::new(SELECT_CAMPAIGNS);
@@ -454,14 +391,14 @@ async fn load(
         .push_bind(id.0.as_bytes().as_slice());
     let row = query
         .build_query_as::<CampaignRow>()
-        .fetch_optional(&mut **transaction)
+        .fetch_optional(&mut *transaction)
         .await?
         .ok_or(CampaignCommandError::NotFound)?;
     row.decode().map_err(load_error)
 }
 
 async fn persist(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     campaign: &mut Campaign,
     now: OffsetDateTime,
 ) -> Result<(), CampaignApplyError> {
@@ -475,7 +412,7 @@ async fn persist(
     let result = sqlx::query("UPDATE mail_campaigns SET version = ?, state = ?, record = ? WHERE campaign_id = ? AND version = ?")
         .bind(u64::from(campaign.version) as i64).bind(campaign.state.as_str()).bind(record)
         .bind(campaign.campaign_id.0.as_bytes().as_slice()).bind(u64::from(prior) as i64)
-        .execute(&mut **transaction).await?;
+        .execute(&mut *transaction).await?;
     if result.rows_affected() != 1 {
         return Err(CampaignCommandError::StaleVersion.into());
     }
@@ -483,7 +420,7 @@ async fn persist(
 }
 
 async fn require_review(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     content: &CampaignContent,
 ) -> Result<(), CampaignApplyError> {
     let current = matches_publication_review(
@@ -508,12 +445,10 @@ async fn require_review(
     }
 }
 
-async fn instance_version(
-    transaction: &mut Transaction<'_, Sqlite>,
-) -> Result<u64, CampaignApplyError> {
+async fn instance_version(transaction: &mut SqliteConnection) -> Result<u64, CampaignApplyError> {
     let version: i64 =
         sqlx::query_scalar("SELECT version FROM instance_identity WHERE singleton = 1")
-            .fetch_one(&mut **transaction)
+            .fetch_one(&mut *transaction)
             .await?;
     CampaignVersion::try_from(version as u64)
         .map_err(|_| CampaignApplyError::CorruptStoredState)?;
@@ -545,7 +480,7 @@ fn change_fingerprint(
 /// Record first publication and its audience atomically with the public ledger.
 /// The marker survives edits, unpublishing, retention, and application restarts.
 pub(crate) async fn queue_article_notification(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     publication_id: Uuid,
     publication: &CanonicalPublicationView,
     content: Option<CampaignContent>,
@@ -554,12 +489,12 @@ pub(crate) async fn queue_article_notification(
     let inserted = sqlx::query("INSERT INTO mail_article_notifications(post_id,publication_id) VALUES(?,?) ON CONFLICT(post_id) DO NOTHING")
         .bind(publication.stable_post_id.as_uuid().as_bytes().as_slice())
         .bind(publication_id.as_bytes().as_slice())
-        .execute(&mut **transaction).await.map_err(PublicationMutationError::Operation)?;
+        .execute(&mut *transaction).await.map_err(PublicationMutationError::Operation)?;
     if inserted.rows_affected() == 0 {
         return Ok(());
     }
     let policy: Option<(Vec<u8>, i64)> = sqlx::query_as("SELECT configuration_binding,enrollment_sequence FROM mail_control_state WHERE singleton=1 AND configuration_binding IS NOT NULL AND COALESCE((SELECT mode FROM mail_settings WHERE singleton=1),mode)='enabled'")
-        .fetch_optional(&mut **transaction).await.map_err(PublicationMutationError::Operation)?;
+        .fetch_optional(&mut *transaction).await.map_err(PublicationMutationError::Operation)?;
     let Some((binding, cutoff)) = policy else {
         return Ok(());
     };
@@ -617,7 +552,7 @@ pub(crate) async fn queue_article_notification(
         .validate()
         .map_err(|_| PublicationMutationError::CorruptStoredState)?;
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM mail_campaigns")
-        .fetch_one(&mut **transaction)
+        .fetch_one(&mut *transaction)
         .await
         .map_err(PublicationMutationError::Operation)?;
     if count >= MAX_CAMPAIGNS as i64 {
@@ -630,7 +565,7 @@ pub(crate) async fn queue_article_notification(
     )
     .bind(campaign.campaign_id.0.as_bytes().as_slice())
     .bind(encode_record(&campaign).map_err(publication_error)?)
-    .execute(&mut **transaction)
+    .execute(&mut *transaction)
     .await
     .map_err(PublicationMutationError::Operation)?;
     Ok(())
@@ -646,7 +581,7 @@ fn publication_error(error: CampaignApplyError) -> PublicationMutationError {
 }
 
 async fn require_publication_authority(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     campaign: &Campaign,
 ) -> Result<(), CampaignApplyError> {
     let CampaignAuthority::Publication { publication_id } = campaign.created_by else {
@@ -654,7 +589,7 @@ async fn require_publication_authority(
     };
     let valid: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM mail_article_notifications WHERE post_id=? AND publication_id=?)")
         .bind(campaign.content.post_id.as_uuid().as_bytes().as_slice())
-        .bind(publication_id.as_bytes().as_slice()).fetch_one(&mut **transaction).await?;
+        .bind(publication_id.as_bytes().as_slice()).fetch_one(&mut *transaction).await?;
     if !valid || campaign.campaign_id.0 != publication_id {
         return Err(CampaignApplyError::CorruptStoredState);
     }
@@ -662,7 +597,7 @@ async fn require_publication_authority(
 }
 
 pub(crate) async fn create_campaign(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     command: CreateCampaign,
     executed_at: OffsetDateTime,
 ) -> Result<Campaign, CampaignApplyError> {
@@ -689,7 +624,7 @@ pub(crate) async fn create_campaign(
         .map_err(auth_error)?;
     require_review(transaction, &command.content).await?;
     let (count, active): (i64, i64) = sqlx::query_as("SELECT COUNT(*), COALESCE(SUM(state IN ('draft','queued','claimed','cancelling')),0) FROM mail_campaigns")
-        .fetch_one(&mut **transaction).await?;
+        .fetch_one(&mut *transaction).await?;
     if active != 0 {
         return Err(CampaignCommandError::ActiveCampaign.into());
     }
@@ -710,7 +645,7 @@ pub(crate) async fn create_campaign(
     let exists: bool =
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM mail_campaigns WHERE campaign_id = ?)")
             .bind(campaign.campaign_id.0.as_bytes().as_slice())
-            .fetch_one(&mut **transaction)
+            .fetch_one(&mut *transaction)
             .await?;
     if exists {
         return Err(CampaignCommandError::IdempotencyConflict.into());
@@ -720,7 +655,7 @@ pub(crate) async fn create_campaign(
     )
     .bind(campaign.campaign_id.0.as_bytes().as_slice())
     .bind(encode_record(&campaign)?)
-    .execute(&mut **transaction)
+    .execute(&mut *transaction)
     .await?;
     receipt(
         transaction,
@@ -734,7 +669,7 @@ pub(crate) async fn create_campaign(
 }
 
 pub(crate) async fn approve_campaign(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     command: ApproveCampaign,
     executed_at: OffsetDateTime,
 ) -> Result<Campaign, CampaignApplyError> {
@@ -794,7 +729,7 @@ pub(crate) async fn approve_campaign(
 }
 
 pub(crate) async fn cancel_campaign(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     command: CancelCampaign,
     executed_at: OffsetDateTime,
 ) -> Result<Campaign, CampaignApplyError> {
@@ -850,7 +785,7 @@ pub(crate) async fn cancel_campaign(
 }
 
 pub(crate) async fn claim_campaign(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     command: ClaimCampaign,
 ) -> Result<Option<Campaign>, CampaignApplyError> {
     if !(1..=MAX_CLAIM_SECONDS).contains(&command.lease_seconds) {
@@ -860,7 +795,7 @@ pub(crate) async fn claim_campaign(
     query.push(" WHERE state IN ('queued','claimed','cancelling') ORDER BY CASE state WHEN 'queued' THEN 1 ELSE 0 END, rowid LIMIT 1");
     let mut rows = query
         .build_query_as::<CampaignRow>()
-        .fetch_all(&mut **transaction)
+        .fetch_all(&mut *transaction)
         .await?;
     let Some(row) = rows.pop() else {
         return Ok(None);
@@ -913,7 +848,7 @@ pub(crate) async fn claim_campaign(
 }
 
 pub(crate) async fn renew_campaign_claim(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     command: RenewCampaignClaim,
     now: OffsetDateTime,
 ) -> Result<Campaign, CampaignApplyError> {
@@ -952,7 +887,7 @@ pub(crate) async fn renew_campaign_claim(
 /// consent and records a durable unique attempt. It grants no separate
 /// permission that can outlive the transaction.
 pub(crate) async fn require_campaign_admission(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     campaign_id: CampaignId,
     fence: CampaignFence,
     configuration_binding: [u8; 32],
@@ -989,7 +924,7 @@ pub(crate) async fn require_campaign_admission(
 }
 
 pub(crate) async fn finish_campaign(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     command: FinishCampaign,
 ) -> Result<Campaign, CampaignApplyError> {
     let fingerprint = finish_fingerprint(&command);
@@ -1034,7 +969,7 @@ pub(crate) async fn finish_campaign(
     sqlx::query("INSERT INTO mail_campaign_finishes (campaign_id,fence,intent,command_fingerprint,result) VALUES (?,?,?,?,?)")
         .bind(command.campaign_id.0.as_bytes().as_slice()).bind(command.fence.0.as_bytes().as_slice())
         .bind(match command.intent {FinishIntent::Complete=>"complete",FinishIntent::Cancel=>"cancel"}).bind(fingerprint.as_slice()).bind(encode_record(&campaign)?)
-        .execute(&mut **transaction).await?;
+        .execute(&mut *transaction).await?;
     Ok(campaign)
 }
 
@@ -1050,12 +985,12 @@ fn finish_fingerprint(command: &FinishCampaign) -> [u8; 32] {
 }
 
 async fn replay_finish(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     command: &FinishCampaign,
     fingerprint: [u8; 32],
 ) -> Result<Option<Campaign>, CampaignApplyError> {
     let row: Option<(Vec<u8>, Vec<u8>, Option<String>)> = sqlx::query_as("SELECT fence,command_fingerprint,CASE WHEN length(CAST(result AS BLOB)) <= 262144 THEN result END FROM mail_campaign_finishes WHERE campaign_id = ?")
-        .bind(command.campaign_id.0.as_bytes().as_slice()).fetch_optional(&mut **transaction).await?;
+        .bind(command.campaign_id.0.as_bytes().as_slice()).fetch_optional(&mut *transaction).await?;
     let Some((fence, saved, result)) = row else {
         return Ok(None);
     };
@@ -1073,7 +1008,7 @@ async fn replay_finish(
 /// attempt. Apply a delta to durable totals: retention may already have removed
 /// other attempts, so recounting the remaining ledger would lose history.
 pub(crate) async fn reconcile_campaign_acceptance(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     campaign_id: CampaignId,
     now: OffsetDateTime,
 ) -> Result<(), CampaignApplyError> {
@@ -1090,7 +1025,7 @@ pub(crate) async fn reconcile_campaign_acceptance(
             if counts.unknown > 0 {
                 CampaignState::Unknown { approval, counts }
             } else {
-                let intent:Option<String>=sqlx::query_scalar("SELECT CASE WHEN length(intent)<=8 THEN intent END FROM mail_campaign_finishes WHERE campaign_id=?").bind(campaign_id.0.as_bytes().as_slice()).fetch_optional(&mut **transaction).await?.flatten();
+                let intent:Option<String>=sqlx::query_scalar("SELECT CASE WHEN length(intent)<=8 THEN intent END FROM mail_campaign_finishes WHERE campaign_id=?").bind(campaign_id.0.as_bytes().as_slice()).fetch_optional(&mut *transaction).await?.flatten();
                 match intent.as_deref() {
                     Some("complete") => CampaignState::Completed { approval, counts },
                     Some("cancel") => CampaignState::Cancelled {
@@ -1140,7 +1075,7 @@ fn settle_unknown_count(counts: &mut CampaignCounts) -> Result<(), CampaignApply
 }
 
 pub(crate) async fn quarantine_interrupted_campaigns(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     now: OffsetDateTime,
 ) -> Result<u64, CampaignApplyError> {
     quarantine(transaction, CampaignQuarantine::Interrupted, now).await
@@ -1149,7 +1084,7 @@ pub(crate) async fn quarantine_interrupted_campaigns(
 /// Recipient retention must close admission before its uniqueness records leave
 /// storage. The durable ledger supplies known aggregate progress at this point.
 pub(crate) async fn quarantine_recipient_history(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     campaign_id: CampaignId,
     counts: CampaignCounts,
     now: OffsetDateTime,
@@ -1176,7 +1111,7 @@ pub(crate) async fn quarantine_recipient_history(
 /// Runs under the offline restore's database lock and acceptance transaction.
 /// Receipts remain immutable; no restored approval or outstanding claim sends.
 pub(crate) async fn quarantine_restored_campaigns(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     restore_id: Uuid,
     now: OffsetDateTime,
 ) -> Result<u64, CampaignApplyError> {
@@ -1184,7 +1119,7 @@ pub(crate) async fn quarantine_restored_campaigns(
 }
 
 pub(crate) async fn quarantine_reset_campaigns(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     reset_id: Uuid,
     now: OffsetDateTime,
 ) -> Result<u64, CampaignApplyError> {
@@ -1197,7 +1132,7 @@ pub(crate) async fn quarantine_reset_campaigns(
 }
 
 async fn quarantine(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     reason: CampaignQuarantine,
     now: OffsetDateTime,
 ) -> Result<u64, CampaignApplyError> {
@@ -1216,7 +1151,7 @@ async fn quarantine(
             .push(" ORDER BY campaign_id LIMIT 100");
         let rows = query
             .build_query_as::<CampaignRow>()
-            .fetch_all(&mut **transaction)
+            .fetch_all(&mut *transaction)
             .await?;
         if rows.is_empty() {
             return Ok(count);
@@ -1233,7 +1168,7 @@ async fn quarantine(
 }
 
 async fn quarantine_one(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     campaign: &mut Campaign,
     reason: CampaignQuarantine,
     now: OffsetDateTime,
@@ -1289,7 +1224,7 @@ struct ReceiptRow {
 }
 
 async fn replay(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     audit: &MutationAuditContext,
     action: &'static str,
     fingerprint: [u8; 32],
@@ -1297,7 +1232,7 @@ async fn replay(
     let row = sqlx::query_as::<_, ReceiptRow>(
         "SELECT audit.principal_kind,audit.actor_user_id,audit.session_id,audit.agent_credential_id,audit.action,audit.outcome,receipt.command_fingerprint,receipt.campaign_id,CASE WHEN length(CAST(receipt.result AS BLOB)) <= 262144 THEN receipt.result END AS result \
          FROM admin_audit_events AS audit LEFT JOIN mail_campaign_receipts AS receipt ON receipt.audit_event_id = audit.audit_event_id WHERE audit.idempotency_key = ?",
-    ).bind(audit.idempotency_key.0.as_bytes().as_slice()).fetch_optional(&mut **transaction).await?;
+    ).bind(audit.idempotency_key.0.as_bytes().as_slice()).fetch_optional(&mut *transaction).await?;
     let Some(row) = row else {
         return Ok(None);
     };
@@ -1325,7 +1260,7 @@ async fn replay(
 }
 
 async fn receipt(
-    transaction: &mut Transaction<'_, Sqlite>,
+    transaction: &mut SqliteConnection,
     audit: &MutationAuditContext,
     action: &'static str,
     fingerprint: [u8; 32],
@@ -1337,7 +1272,7 @@ async fn receipt(
     sqlx::query("INSERT INTO mail_campaign_receipts (idempotency_key,audit_event_id,command_fingerprint,campaign_id,result) VALUES (?,?,?,?,?)")
         .bind(audit.idempotency_key.0.as_bytes().as_slice()).bind(audit.audit_event_id.as_uuid().as_bytes().as_slice())
         .bind(fingerprint.as_slice()).bind(campaign.campaign_id.0.as_bytes().as_slice()).bind(encode_record(campaign)?)
-        .execute(&mut **transaction).await?;
+        .execute(&mut *transaction).await?;
     Ok(())
 }
 
@@ -1359,7 +1294,7 @@ mod tests {
             DatabaseBusyTimeout, DatabaseConfigurationView, DatabaseReadPoolSize,
             DatabaseWriterQueueCapacity,
         },
-        database::{self, store::DatabaseStore},
+        database::{self, DatabaseStore, SubscriberMutationError},
         domain::{
             auth::store::{
                 AdminMutationKey, AuditPrincipalReference, ConfiguredLoginProviders,
@@ -1376,7 +1311,7 @@ mod tests {
                     FeedbackObservation, FinishAttempt, RecipientHandle, RecordFeedbackObservation,
                     RequestEnrollment, ResetSubscriberConsent, SubmissionOutcome,
                     SubscriberCommandError, SubscriberDigest, SubscriberMode, SubscriberPolicy,
-                    store::{SubscriberMutationError, cleanup as cleanup_subscribers},
+                    store::cleanup as cleanup_subscribers,
                 },
             },
             publication::store::InstallStartupSnapshot,
@@ -1396,12 +1331,9 @@ mod tests {
         async fn start() -> Self {
             let root = tempfile::tempdir().unwrap();
             let path = root.path().join("state/maincopy.db");
-            database::bootstrap(configuration(&path))
-                .await
-                .unwrap()
-                .close()
-                .await
-                .unwrap();
+            let (store, writer) = database::open(configuration(&path)).await.unwrap();
+            drop(store);
+            writer.close().await.unwrap();
             let mut connection = SqliteConnection::connect_with(
                 &SqliteConnectOptions::new()
                     .filename(&path)
@@ -1445,8 +1377,7 @@ mod tests {
 
         async fn open(root: tempfile::TempDir) -> Self {
             let path = root.path().join("state/maincopy.db");
-            let database = database::bootstrap(configuration(&path)).await.unwrap();
-            let (store, writer) = database.into_store(16);
+            let (store, writer) = database::open(configuration(&path)).await.unwrap();
             let shutdown = CancellationToken::new();
             let stopping = shutdown.clone();
             let writer = tokio::spawn(async move {
@@ -2459,7 +2390,7 @@ mod tests {
             let attempts: i64 =
                 sqlx::query_scalar("SELECT count(*) FROM mail_attempts WHERE campaign_id = ?")
                     .bind(claimed.campaign_id.0.as_bytes().as_slice())
-                    .fetch_one(&harness.store.mail.readers)
+                    .fetch_one(harness.store.readers())
                     .await
                     .unwrap();
             assert_eq!(attempts, i64::from(admit_first));
@@ -2479,7 +2410,7 @@ mod tests {
                 if counts == (CampaignCounts { accepted: 0, rejected: u64::from(admit_first), unknown: 0 }))
             );
             let receipts: i64 = sqlx::query_scalar("SELECT count(*) FROM mail_campaign_receipts")
-                .fetch_one(&harness.store.mail.readers)
+                .fetch_one(harness.store.readers())
                 .await
                 .unwrap();
             assert_eq!(
@@ -2875,7 +2806,7 @@ mod tests {
             Some(draft)
         );
         let receipts: i64 = sqlx::query_scalar("SELECT count(*) FROM mail_campaign_receipts")
-            .fetch_one(&harness.store.mail.readers)
+            .fetch_one(harness.store.readers())
             .await
             .unwrap();
         assert_eq!(receipts, 1);

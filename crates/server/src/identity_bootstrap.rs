@@ -18,12 +18,12 @@ use zeroize::Zeroize as _;
 use crate::{
     cli::BootstrapCredential,
     config::{HostConfigurationLoader, IdentityStartupBootstrap},
-    database::{self, DatabaseStore},
+    database::{self, AuthMutationError, DatabaseStore},
     domain::auth::{
         Argon2idPolicy, CanonicalUsername, MAX_PASSWORD_BYTES, PasswordHashingError,
         store::{
-            AuthCommandError, AuthLoadError, AuthMutationError, BootstrapIdentity,
-            BootstrapIdentityResult, ConfiguredLoginProviders, NewHumanCredential,
+            AuthCommandError, AuthLoadError, BootstrapIdentity, BootstrapIdentityResult,
+            ConfiguredLoginProviders, NewHumanCredential,
         },
     },
     error::{ApplicationError, ProcessError, StartupStage},
@@ -171,8 +171,8 @@ pub(crate) async fn bootstrap_owner(
         }
     };
 
-    let database = match database::bootstrap(host_view.database).await {
-        Ok(database) => database,
+    let (store, writer) = match database::open(host_view.database).await {
+        Ok(opened) => opened,
         Err(database::DatabaseStartupError::AlreadyOwned) => {
             return Err(ProcessError::AlreadyRunning);
         }
@@ -184,7 +184,6 @@ pub(crate) async fn bootstrap_owner(
             ));
         }
     };
-    let (store, writer) = database.into_store(host_view.database.writer_queue_capacity.get());
     let writer_shutdown = CancellationToken::new();
     let writer_task = tokio::spawn(writer.run(writer_shutdown.clone()));
 

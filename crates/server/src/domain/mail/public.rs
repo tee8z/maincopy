@@ -43,9 +43,9 @@ use super::{
         ConfirmEnrollment, ControlOutcome, EnrollmentRequestResult, FeedbackHealth,
         ManageEnrollment, RequestEnrollment, SubscriberCommandError, SubscriberDigest,
         SubscriberMode,
-        store::{SubscriberMutationError, SubscriberStore},
     },
 };
+use crate::database::{SubscriberMutationError, SubscriberStore};
 
 const SUBSCRIBE_ROUTE: &str = "/email/subscribe";
 const CONFIRM_ROUTE: &str = "/email/confirm/{token}";

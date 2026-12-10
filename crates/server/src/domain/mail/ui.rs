@@ -28,14 +28,8 @@ use super::{
         Campaign, CampaignContent, CampaignCounts, CampaignId, CampaignProgress,
         CampaignQuarantine, CampaignState, CampaignVersion,
     },
-    store::{
-        ApproveCampaign, CampaignCommandError, CampaignMutationError, CampaignPage, CampaignStore,
-        CancelCampaign, CreateCampaign,
-    },
-    subscriber::{
-        FeedbackHealth, SubscriberMode, SubscriberStatus,
-        store::{SubscriberLoadError, SubscriberMutationError, SubscriberStore},
-    },
+    store::{ApproveCampaign, CampaignCommandError, CampaignPage, CancelCampaign, CreateCampaign},
+    subscriber::{FeedbackHealth, SubscriberMode, SubscriberStatus, store::SubscriberLoadError},
 };
 use crate::{
     admin::{
@@ -45,6 +39,7 @@ use crate::{
         request_id::RequestId,
         ui::{self as admin_ui, PageKind},
     },
+    database::{CampaignMutationError, CampaignStore, SubscriberMutationError, SubscriberStore},
     domain::{
         auth::store::AdminMutationKey,
         publication::activation::{PublicationCoordinatorHandle, PublicationReadProjection},

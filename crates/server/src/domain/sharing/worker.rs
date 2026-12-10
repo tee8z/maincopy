@@ -15,11 +15,11 @@ use super::{
     settings::{Channel, ChannelMode, SubstackSettings},
     store::{
         ClaimDelivery, DeliveryFailure, DeliveryOutcome, DueDelivery, FinishDelivery,
-        SharingCommandError, SharingLoadError, SharingMutationError, SharingStore,
+        SharingCommandError, SharingLoadError,
     },
     substack::SubstackClient,
 };
-use crate::database::store::DatabaseAdmissionError;
+use crate::database::{DatabaseAdmissionError, SharingMutationError, SharingStore};
 
 const POLL_INTERVAL: Duration = Duration::from_secs(30);
 

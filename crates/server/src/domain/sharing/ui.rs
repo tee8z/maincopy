@@ -30,7 +30,6 @@ use super::{
     },
     store::{
         Delivery, DeliveryFailure, DeliveryState, ShareTeaser, SharedTeaser, SharingCommandError,
-        SharingMutationError, SharingStore,
     },
 };
 use crate::{
@@ -41,6 +40,7 @@ use crate::{
         request_id::RequestId,
         ui::{self as admin_ui, PageKind},
     },
+    database::{SharingMutationError, SharingStore},
     domain::auth::store::AdminMutationKey,
 };
 

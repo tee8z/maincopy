@@ -26,7 +26,7 @@ use crate::{
         problem::{AdminProblem, AdminProblemEnvelope, problem_response},
         request_id::RequestId,
     },
-    database::store::{DatabaseAdmissionError, DatabaseCommandError, DatabaseMutationError},
+    database::{DatabaseAdmissionError, DatabaseCommandError, DatabaseMutationError},
     domain::{
         auth::store::{AdminMutationKey, MutationAuditContext},
         source::store::SourceLoadError,

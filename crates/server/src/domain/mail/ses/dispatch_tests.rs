@@ -95,7 +95,7 @@ impl Fixture {
     async fn start(confirmation_budget: u64) -> Self {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("state/maincopy.db");
-        let database = database::bootstrap(DatabaseConfigurationView {
+        let (store, writer) = database::open(DatabaseConfigurationView {
             path: &path,
             busy_timeout: DatabaseBusyTimeout::from_milliseconds(1000).unwrap(),
             writer_queue_capacity: DatabaseWriterQueueCapacity::new(32).unwrap(),
@@ -103,7 +103,6 @@ impl Fixture {
         })
         .await
         .unwrap();
-        let (store, writer) = database.into_store(32);
         let stop_writer = CancellationToken::new();
         let stopped = stop_writer.clone();
         let writer = tokio::spawn(async move {

@@ -84,7 +84,8 @@ not precedent. Reviews must approve and document exceptions.
 - Keep domain SQL in its concrete `store.rs` and connection ownership in
   `database`. Do not expose SQLx connections through application stores.
 - Use concrete mutation commands with direct precondition, version, identity,
-  and idempotency fields. Dispatch their closed enum through the sole writer.
+  and idempotency fields. Wire them through `sole-writer` in `database::db` so
+  domain stores stay pure SQL.
 - Use a bounded, read-only, query-only pool for reads.
 - Put structural integrity in strict migrations and transition rules in domain
   code.

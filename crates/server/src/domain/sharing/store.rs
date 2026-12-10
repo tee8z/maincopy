@@ -3,10 +3,9 @@
 //! with a recorded outcome, so no restart can post it twice.
 
 use markdown_compiler::PostId;
-use sqlx::{Row as _, Sqlite, SqlitePool, Transaction, sqlite::SqliteRow};
+use sqlx::{Row as _, SqliteConnection, SqlitePool, sqlite::SqliteRow};
 use thiserror::Error;
 use time::OffsetDateTime;
-use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use super::{
@@ -14,10 +13,7 @@ use super::{
     teaser::Teaser,
 };
 use crate::{
-    database::{
-        fingerprint::CommandFingerprintBuilder,
-        store::{DatabaseAdmissionError, DatabaseCommandError, Mutation, MutationSender},
-    },
+    database::{DatabaseCommandError, fingerprint::CommandFingerprintBuilder},
     domain::{
         auth::store::{
             AuthApplyError, AuthCommandError, MutationAuditContext, append_success_audit,
@@ -35,11 +31,8 @@ const MAX_ATTEMPTS: i64 = 6;
 const BASE_RETRY_SECONDS: i64 = 60;
 const MAX_POSTED_URL_BYTES: usize = 2048;
 
-#[derive(Clone)]
-pub(crate) struct SharingStore {
-    readers: SqlitePool,
-    mutations: MutationSender,
-}
+#[derive(Clone, Default)]
+pub(crate) struct SharingSql;
 
 /// Why a delivery stopped without a post. The admin page explains each one.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -168,14 +161,6 @@ pub(crate) enum SharingCommandError {
     OutcomeUnknown,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
-pub(crate) enum SharingMutationError {
-    #[error(transparent)]
-    Admission(#[from] DatabaseAdmissionError),
-    #[error(transparent)]
-    Command(#[from] SharingCommandError),
-}
-
 #[derive(Debug, Error)]
 pub(crate) enum SharingApplyError {
     #[error(transparent)]
@@ -186,22 +171,16 @@ pub(crate) enum SharingApplyError {
     CorruptStoredState,
 }
 
-impl SharingStore {
-    pub(crate) fn new(readers: SqlitePool, mutations: mpsc::Sender<Mutation>) -> Self {
-        Self {
-            readers,
-            mutations: MutationSender::new(mutations),
-        }
-    }
-
+impl SharingSql {
     pub(crate) async fn substack(
         &self,
+        readers: &SqlitePool,
     ) -> Result<Option<StoredChannel<SubstackSettings>>, SharingLoadError> {
         let row = sqlx::query(
             "SELECT version,mode,credentials_rejected,subdomain,session_cookie \
              FROM sharing_substack WHERE singleton=1",
         )
-        .fetch_optional(&self.readers)
+        .fetch_optional(readers)
         .await?;
         let Some(row) = row else {
             return Ok(None);
@@ -218,6 +197,7 @@ impl SharingStore {
     /// The longest-waiting queued delivery whose retry time has passed.
     pub(crate) async fn due(
         &self,
+        readers: &SqlitePool,
         channel: Channel,
         now: OffsetDateTime,
     ) -> Result<Option<DueDelivery>, SharingLoadError> {
@@ -230,7 +210,7 @@ impl SharingStore {
         )
         .bind(channel.as_str())
         .bind(now.unix_timestamp())
-        .fetch_optional(&self.readers)
+        .fetch_optional(readers)
         .await?;
         let Some(row) = row else {
             return Ok(None);
@@ -246,8 +226,12 @@ impl SharingStore {
     }
 
     /// The newest teasers with their deliveries, read as one snapshot.
-    pub(crate) async fn recent(&self, limit: u32) -> Result<Vec<SharedTeaser>, SharingLoadError> {
-        let mut transaction = self.readers.begin().await?;
+    pub(crate) async fn recent(
+        &self,
+        readers: &SqlitePool,
+        limit: u32,
+    ) -> Result<Vec<SharedTeaser>, SharingLoadError> {
+        let mut transaction = readers.begin().await?;
         let teasers = sqlx::query(
             "SELECT post_id,created_at,title,summary,url FROM sharing_teasers \
              ORDER BY created_at DESC,post_id LIMIT ?",
@@ -290,63 +274,46 @@ impl SharingStore {
 
     pub(crate) async fn update_substack(
         &self,
+        conn: &mut SqliteConnection,
         command: UpdateSubstack,
-    ) -> Result<(), SharingMutationError> {
-        self.mutations
-            .send(
-                |respond_to| Mutation::UpdateSharingSubstack {
-                    command,
-                    respond_to,
-                },
-                SharingCommandError::OutcomeUnknown,
-            )
-            .await
+        executed_at: OffsetDateTime,
+    ) -> Result<(), SharingApplyError> {
+        update_substack(conn, command, executed_at).await
     }
 
-    pub(crate) async fn share(&self, command: ShareTeaser) -> Result<(), SharingMutationError> {
-        self.mutations
-            .send(
-                |respond_to| Mutation::ShareTeaser {
-                    command,
-                    respond_to,
-                },
-                SharingCommandError::OutcomeUnknown,
-            )
-            .await
+    pub(crate) async fn share(
+        &self,
+        conn: &mut SqliteConnection,
+        command: ShareTeaser,
+        executed_at: OffsetDateTime,
+    ) -> Result<(), SharingApplyError> {
+        share(conn, command, executed_at).await
     }
 
-    pub(crate) async fn claim(&self, command: ClaimDelivery) -> Result<(), SharingMutationError> {
-        self.mutations
-            .send(
-                |respond_to| Mutation::ClaimSharingDelivery {
-                    command,
-                    respond_to,
-                },
-                SharingCommandError::OutcomeUnknown,
-            )
-            .await
+    pub(crate) async fn claim(
+        &self,
+        conn: &mut SqliteConnection,
+        command: ClaimDelivery,
+        now: OffsetDateTime,
+    ) -> Result<(), SharingApplyError> {
+        claim(conn, command, now).await
     }
 
-    pub(crate) async fn finish(&self, command: FinishDelivery) -> Result<(), SharingMutationError> {
-        self.mutations
-            .send(
-                |respond_to| Mutation::FinishSharingDelivery {
-                    command,
-                    respond_to,
-                },
-                SharingCommandError::OutcomeUnknown,
-            )
-            .await
+    pub(crate) async fn finish(
+        &self,
+        conn: &mut SqliteConnection,
+        command: FinishDelivery,
+        now: OffsetDateTime,
+    ) -> Result<(), SharingApplyError> {
+        finish(conn, command, now).await
     }
 
-    /// Fail deliveries a previous process left mid-request. Returns the count.
-    pub(crate) async fn fail_interrupted(&self) -> Result<u64, SharingMutationError> {
-        self.mutations
-            .send(
-                |respond_to| Mutation::FailInterruptedSharing { respond_to },
-                SharingCommandError::OutcomeUnknown,
-            )
-            .await
+    pub(crate) async fn fail_interrupted(
+        &self,
+        conn: &mut SqliteConnection,
+        now: OffsetDateTime,
+    ) -> Result<u64, SharingApplyError> {
+        fail_interrupted(conn, now).await
     }
 }
 
@@ -432,7 +399,7 @@ fn auth_error(error: AuthApplyError) -> SharingApplyError {
 
 /// An exact retry of a recorded command succeeds again without a second write.
 async fn replayed(
-    transaction: &mut Transaction<'_, Sqlite>,
+    conn: &mut SqliteConnection,
     audit: &MutationAuditContext,
     action: &'static str,
     fingerprint: [u8; 32],
@@ -444,7 +411,7 @@ async fn replayed(
          ON receipt.audit_event_id=audit.audit_event_id WHERE audit.idempotency_key=?",
     )
     .bind(audit.idempotency_key.0.as_bytes().as_slice())
-    .fetch_optional(&mut **transaction)
+    .fetch_optional(&mut *conn)
     .await?;
     let Some(row) = row else {
         return Ok(false);
@@ -467,19 +434,19 @@ async fn replayed(
 }
 
 async fn record_receipt(
-    transaction: &mut Transaction<'_, Sqlite>,
+    conn: &mut SqliteConnection,
     audit: &MutationAuditContext,
     executed_at: OffsetDateTime,
     action: &'static str,
     fingerprint: [u8; 32],
 ) -> Result<(), SharingApplyError> {
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM sharing_receipts")
-        .fetch_one(&mut **transaction)
+        .fetch_one(&mut *conn)
         .await?;
     if count >= MAX_RECEIPTS {
         return Err(SharingCommandError::Capacity.into());
     }
-    append_success_audit(transaction, audit, executed_at, action)
+    append_success_audit(conn, audit, executed_at, action)
         .await
         .map_err(auth_error)?;
     sqlx::query(
@@ -489,21 +456,21 @@ async fn record_receipt(
     .bind(audit.idempotency_key.0.as_bytes().as_slice())
     .bind(audit.audit_event_id.as_uuid().as_bytes().as_slice())
     .bind(fingerprint.as_slice())
-    .execute(&mut **transaction)
+    .execute(&mut *conn)
     .await?;
     Ok(())
 }
 
 /// Returns the version to write after checking the form's expected version.
 async fn next_version(
-    transaction: &mut Transaction<'_, Sqlite>,
+    conn: &mut SqliteConnection,
     channel: Channel,
     expected_version: u64,
 ) -> Result<(Option<i64>, i64), SharingApplyError> {
     let current: Option<i64> = sqlx::query_scalar(match channel {
         Channel::Substack => "SELECT version FROM sharing_substack WHERE singleton=1",
     })
-    .fetch_optional(&mut **transaction)
+    .fetch_optional(&mut *conn)
     .await?;
     if current.unwrap_or(0)
         != i64::try_from(expected_version).map_err(|_| SharingCommandError::InvalidValue)?
@@ -517,8 +484,8 @@ async fn next_version(
     Ok((current, next))
 }
 
-pub(crate) async fn update_substack(
-    transaction: &mut Transaction<'_, Sqlite>,
+async fn update_substack(
+    conn: &mut SqliteConnection,
     command: UpdateSubstack,
     executed_at: OffsetDateTime,
 ) -> Result<(), SharingApplyError> {
@@ -533,21 +500,14 @@ pub(crate) async fn update_substack(
             .map(|session| session.expose().as_bytes()),
     );
     let fingerprint = fingerprint.finish();
-    if replayed(
-        transaction,
-        &command.audit,
-        UPDATE_SUBSTACK_ACTION,
-        fingerprint,
-    )
-    .await?
-    {
+    if replayed(conn, &command.audit, UPDATE_SUBSTACK_ACTION, fingerprint).await? {
         return Ok(());
     }
-    require_fresh_browser_owner(transaction, &command.audit.principal, executed_at)
+    require_fresh_browser_owner(conn, &command.audit.principal, executed_at)
         .await
         .map_err(auth_error)?;
     let (current, version) =
-        next_version(transaction, Channel::Substack, command.expected_version).await?;
+        next_version(conn, Channel::Substack, command.expected_version).await?;
     match (&command.session, current) {
         // New credentials clear an earlier provider rejection.
         (Some(session), _) => {
@@ -561,7 +521,7 @@ pub(crate) async fn update_substack(
             .bind(command.mode.as_str())
             .bind(command.subdomain.as_str())
             .bind(session.expose())
-            .execute(&mut **transaction)
+            .execute(&mut *conn)
             .await?;
         }
         (None, Some(_)) => {
@@ -571,13 +531,13 @@ pub(crate) async fn update_substack(
             .bind(version)
             .bind(command.mode.as_str())
             .bind(command.subdomain.as_str())
-            .execute(&mut **transaction)
+            .execute(&mut *conn)
             .await?;
         }
         (None, None) => return Err(SharingCommandError::InvalidValue.into()),
     }
     record_receipt(
-        transaction,
+        conn,
         &command.audit,
         executed_at,
         UPDATE_SUBSTACK_ACTION,
@@ -586,8 +546,8 @@ pub(crate) async fn update_substack(
     .await
 }
 
-pub(crate) async fn share(
-    transaction: &mut Transaction<'_, Sqlite>,
+async fn share(
+    conn: &mut SqliteConnection,
     command: ShareTeaser,
     executed_at: OffsetDateTime,
 ) -> Result<(), SharingApplyError> {
@@ -595,24 +555,17 @@ pub(crate) async fn share(
     fingerprint.uuid(&command.post_id.as_uuid());
     fingerprint.field(command.channel.as_str().as_bytes());
     let fingerprint = fingerprint.finish();
-    if replayed(
-        transaction,
-        &command.audit,
-        SHARE_TEASER_ACTION,
-        fingerprint,
-    )
-    .await?
-    {
+    if replayed(conn, &command.audit, SHARE_TEASER_ACTION, fingerprint).await? {
         return Ok(());
     }
-    require_fresh_browser_owner(transaction, &command.audit.principal, executed_at)
+    require_fresh_browser_owner(conn, &command.audit.principal, executed_at)
         .await
         .map_err(auth_error)?;
     let post_id = command.post_id.as_uuid();
     let exists: bool =
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sharing_teasers WHERE post_id=?)")
             .bind(post_id.as_bytes().as_slice())
-            .fetch_one(&mut **transaction)
+            .fetch_one(&mut *conn)
             .await?;
     if !exists {
         return Err(SharingCommandError::NotFound.into());
@@ -621,11 +574,11 @@ pub(crate) async fn share(
         sqlx::query_scalar("SELECT state FROM sharing_deliveries WHERE post_id=? AND channel=?")
             .bind(post_id.as_bytes().as_slice())
             .bind(command.channel.as_str())
-            .fetch_optional(&mut **transaction)
+            .fetch_optional(&mut *conn)
             .await?;
     let now = executed_at.unix_timestamp();
     match state.as_deref() {
-        None => insert_delivery(transaction, post_id, command.channel, now).await?,
+        None => insert_delivery(conn, post_id, command.channel, now).await?,
         Some("failed") => {
             sqlx::query(
                 "UPDATE sharing_deliveries SET state='queued',attempts=0,retry_after=0,\
@@ -634,7 +587,7 @@ pub(crate) async fn share(
             .bind(now)
             .bind(post_id.as_bytes().as_slice())
             .bind(command.channel.as_str())
-            .execute(&mut **transaction)
+            .execute(&mut *conn)
             .await?;
         }
         Some("queued" | "sending" | "posted") => {
@@ -643,7 +596,7 @@ pub(crate) async fn share(
         Some(_) => return Err(SharingApplyError::CorruptStoredState),
     }
     record_receipt(
-        transaction,
+        conn,
         &command.audit,
         executed_at,
         SHARE_TEASER_ACTION,
@@ -653,7 +606,7 @@ pub(crate) async fn share(
 }
 
 async fn insert_delivery(
-    transaction: &mut Transaction<'_, Sqlite>,
+    conn: &mut SqliteConnection,
     post_id: Uuid,
     channel: Channel,
     now: i64,
@@ -665,13 +618,13 @@ async fn insert_delivery(
     .bind(post_id.as_bytes().as_slice())
     .bind(channel.as_str())
     .bind(now)
-    .execute(&mut **transaction)
+    .execute(&mut *conn)
     .await?;
     Ok(())
 }
 
-pub(crate) async fn claim(
-    transaction: &mut Transaction<'_, Sqlite>,
+async fn claim(
+    conn: &mut SqliteConnection,
     command: ClaimDelivery,
     now: OffsetDateTime,
 ) -> Result<(), SharingApplyError> {
@@ -684,7 +637,7 @@ pub(crate) async fn claim(
         }
     })
     .bind(version)
-    .fetch_one(&mut **transaction)
+    .fetch_one(&mut *conn)
     .await?;
     if !sendable {
         return Err(SharingCommandError::StaleVersion.into());
@@ -697,7 +650,7 @@ pub(crate) async fn claim(
     .bind(command.post_id.as_uuid().as_bytes().as_slice())
     .bind(command.channel.as_str())
     .bind(now.unix_timestamp())
-    .execute(&mut **transaction)
+    .execute(&mut *conn)
     .await?;
     if claimed.rows_affected() != 1 {
         return Err(SharingCommandError::StateConflict.into());
@@ -705,8 +658,8 @@ pub(crate) async fn claim(
     Ok(())
 }
 
-pub(crate) async fn finish(
-    transaction: &mut Transaction<'_, Sqlite>,
+async fn finish(
+    conn: &mut SqliteConnection,
     command: FinishDelivery,
     now: OffsetDateTime,
 ) -> Result<(), SharingApplyError> {
@@ -716,7 +669,7 @@ pub(crate) async fn finish(
     )
     .bind(post_id.as_bytes().as_slice())
     .bind(command.channel.as_str())
-    .fetch_optional(&mut **transaction)
+    .fetch_optional(&mut *conn)
     .await?;
     let attempts = attempts.ok_or(SharingCommandError::StateConflict)?;
     let now = now.unix_timestamp();
@@ -756,7 +709,7 @@ pub(crate) async fn finish(
     update
         .bind(post_id.as_bytes().as_slice())
         .bind(command.channel.as_str())
-        .execute(&mut **transaction)
+        .execute(&mut *conn)
         .await?;
     if matches!(outcome, DeliveryOutcome::CredentialsRejected { .. }) {
         // A newer save keeps its fresh credentials: only this version is marked.
@@ -769,7 +722,7 @@ pub(crate) async fn finish(
             i64::try_from(command.settings_version)
                 .map_err(|_| SharingCommandError::InvalidValue)?,
         )
-        .execute(&mut **transaction)
+        .execute(&mut *conn)
         .await?;
     }
     Ok(())
@@ -786,8 +739,8 @@ fn stored_draft(draft: Option<u64>) -> Result<Option<i64>, SharingCommandError> 
         .transpose()
 }
 
-pub(crate) async fn fail_interrupted(
-    transaction: &mut Transaction<'_, Sqlite>,
+async fn fail_interrupted(
+    conn: &mut SqliteConnection,
     now: OffsetDateTime,
 ) -> Result<u64, SharingApplyError> {
     let failed = sqlx::query(
@@ -795,7 +748,7 @@ pub(crate) async fn fail_interrupted(
          WHERE state='sending'",
     )
     .bind(now.unix_timestamp())
-    .execute(&mut **transaction)
+    .execute(&mut *conn)
     .await?;
     Ok(failed.rows_affected())
 }
@@ -804,7 +757,7 @@ pub(crate) async fn fail_interrupted(
 /// A provider may have accepted any unfinished teaser after the backup was
 /// taken, so none is sent again and the channel waits for its Owner.
 pub(crate) async fn hold_restored_sharing(
-    transaction: &mut Transaction<'_, Sqlite>,
+    conn: &mut SqliteConnection,
     now: OffsetDateTime,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
@@ -812,10 +765,10 @@ pub(crate) async fn hold_restored_sharing(
          WHERE state IN ('queued','sending')",
     )
     .bind(now.unix_timestamp())
-    .execute(&mut **transaction)
+    .execute(&mut *conn)
     .await?;
     sqlx::query("UPDATE sharing_substack SET mode='paused'")
-        .execute(&mut **transaction)
+        .execute(&mut *conn)
         .await?;
     Ok(())
 }
@@ -823,7 +776,7 @@ pub(crate) async fn hold_restored_sharing(
 /// Record an article's teaser with its first publication and queue it for the
 /// channels enabled at that moment. Edits and later publications add nothing.
 pub(crate) async fn queue_teaser(
-    transaction: &mut Transaction<'_, Sqlite>,
+    conn: &mut SqliteConnection,
     publication_id: Uuid,
     publication: &CanonicalPublicationView,
     teaser: Option<Teaser>,
@@ -844,7 +797,7 @@ pub(crate) async fn queue_teaser(
     )
     .bind(post_id.as_bytes().as_slice())
     .bind(publication_id.as_bytes().as_slice())
-    .fetch_one(&mut **transaction)
+    .fetch_one(&mut *conn)
     .await
     .map_err(PublicationMutationError::Operation)?;
     if !first_publication {
@@ -864,7 +817,7 @@ pub(crate) async fn queue_teaser(
     .bind(view.title)
     .bind(view.summary)
     .bind(view.url)
-    .execute(&mut **transaction)
+    .execute(&mut *conn)
     .await
     .map_err(PublicationMutationError::Operation)?;
     if inserted.rows_affected() == 0 {
@@ -876,11 +829,11 @@ pub(crate) async fn queue_teaser(
                 "SELECT EXISTS(SELECT 1 FROM sharing_substack WHERE mode='enabled')"
             }
         })
-        .fetch_one(&mut **transaction)
+        .fetch_one(&mut *conn)
         .await
         .map_err(PublicationMutationError::Operation)?;
         if enabled {
-            insert_delivery(transaction, post_id, channel, now)
+            insert_delivery(conn, post_id, channel, now)
                 .await
                 .map_err(PublicationMutationError::Operation)?;
         }
@@ -905,17 +858,16 @@ mod tests {
     async fn restore_pauses_sharing_and_never_resends_an_unfinished_teaser() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("state/maincopy.db");
-        database::bootstrap(DatabaseConfigurationView {
+        let (store, writer) = database::open(DatabaseConfigurationView {
             path: &path,
             busy_timeout: DatabaseBusyTimeout::from_milliseconds(1000).unwrap(),
             writer_queue_capacity: DatabaseWriterQueueCapacity::new(16).unwrap(),
             read_pool_size: DatabaseReadPoolSize::new(2).unwrap(),
         })
         .await
-        .unwrap()
-        .close()
-        .await
         .unwrap();
+        drop(store);
+        writer.close().await.unwrap();
         let options = SqliteConnectOptions::new()
             .filename(&path)
             .foreign_keys(true);

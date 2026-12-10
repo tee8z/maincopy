@@ -3,16 +3,19 @@ use std::sync::Arc;
 use axum::{Extension, Router, extract::FromRef, middleware};
 use utoipa_axum::{router::OpenApiRouter, routes};
 
-use crate::domain::{
-    mail::ui::{self as mail_ui, MailUiState},
-    profile::ProfileStore,
-    publication::{
-        activation::PublicationCoordinatorHandle, admin as publication_admin, ui as publication_ui,
+use crate::{
+    database::ProfileStore,
+    domain::{
+        mail::ui::{self as mail_ui, MailUiState},
+        publication::{
+            activation::PublicationCoordinatorHandle, admin as publication_admin,
+            ui as publication_ui,
+        },
+        sharing::ui::{self as sharing_ui, SharingUiState},
+        source::{admin as source_admin, ui as source_ui},
     },
-    sharing::ui::{self as sharing_ui, SharingUiState},
-    source::{admin as source_admin, ui as source_ui},
+    source_sync::SourceSyncHandle,
 };
-use crate::source_sync::SourceSyncHandle;
 use maincopy_shared::auth::AdminScope;
 
 mod assets;

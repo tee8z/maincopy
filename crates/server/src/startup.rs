@@ -1378,8 +1378,8 @@ async fn start_database(host: &HostConfiguration) -> Result<StartedDatabase, Pro
                 error,
             )
         })?;
-    let database = match database::bootstrap(host.database).await {
-        Ok(database) => database,
+    let (store, writer) = match database::open(host.database).await {
+        Ok(opened) => opened,
         Err(database::DatabaseStartupError::AlreadyOwned) => {
             return Err(ProcessError::AlreadyRunning);
         }
@@ -1391,7 +1391,6 @@ async fn start_database(host: &HostConfiguration) -> Result<StartedDatabase, Pro
             ));
         }
     };
-    let (store, writer) = database.into_store(host.database.writer_queue_capacity.get());
     let shutdown = CancellationToken::new();
     let task = spawn_critical_task(CriticalTask::new(
         CriticalTaskName::DatabaseWriter,
@@ -2027,8 +2026,7 @@ Durable article body.\n";
 
     async fn bootstrap_test_identity(startup: &StartupConfiguration) {
         let host = startup._host.view();
-        let database = database::bootstrap(host.database).await.unwrap();
-        let (store, writer) = database.into_store(host.database.writer_queue_capacity.get());
+        let (store, writer) = database::open(host.database).await.unwrap();
         let shutdown = CancellationToken::new();
         let writer_shutdown = shutdown.clone();
         let writer = tokio::spawn(async move {
@@ -2231,8 +2229,7 @@ credentials = { source = \"file\", path = \"must-not-open.json\" }\n";
             .unwrap()
             .load(&config_path)
             .unwrap();
-        let database = database::bootstrap(host.view().database).await.unwrap();
-        let (store, writer) = database.into_store(host.view().database.writer_queue_capacity.get());
+        let (store, writer) = database::open(host.view().database).await.unwrap();
         let cancellation = CancellationToken::new();
         let running = tokio::spawn(writer.run(cancellation.clone()));
         let mut output = Vec::new();
@@ -3514,12 +3511,13 @@ credentials = { source = \"file\", path = \"must-not-open.json\" }\n";
             .unwrap();
         let host = configuration.view();
         let process_lock = ProcessLock::acquire(host.runtime_root).unwrap();
-        let database = database::bootstrap(host.database).await.unwrap();
+        let (store, writer) = database::open(host.database).await.unwrap();
         for address in addresses {
             let listener = tokio::net::TcpListener::bind(address).await.unwrap();
             drop(listener);
         }
-        database.close().await.unwrap();
+        writer.close().await.unwrap();
+        drop(store);
         drop(process_lock);
         drop(reservations);
     }
@@ -3961,8 +3959,7 @@ credentials = { source = \"file\", path = \"must-not-open.json\" }\n";
         let startup =
             StartupConfiguration::load_with_discovery(config_path, discover_content_tree).unwrap();
         let host = startup._host.view();
-        let bootstrapped = database::bootstrap(host.database).await.unwrap();
-        let (store, writer) = bootstrapped.into_store(4);
+        let (store, writer) = database::open(host.database).await.unwrap();
         let metrics = Metrics::new(&store.health.metrics).unwrap();
         let collector = MetricsCollector::new(
             metrics,

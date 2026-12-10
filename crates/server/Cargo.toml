@@ -43,6 +43,7 @@ rpassword.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+sole-writer.workspace = true
 sqlx.workspace = true
 subtle.workspace = true
 tar.workspace = true
@@ -75,6 +76,7 @@ rustix = { workspace = true, features = ["fs", "std"] }
 lightningcss.workspace = true
 mermaid-rs-renderer.workspace = true
 serde_json.workspace = true
+sole-writer = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true, features = ["test-util"] }
 tower = { workspace = true, features = ["util"] }
 

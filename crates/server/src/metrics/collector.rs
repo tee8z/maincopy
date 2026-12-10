@@ -328,7 +328,7 @@ mod tests {
         };
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("state/maincopy.db");
-        let bootstrapped = database::bootstrap(DatabaseConfigurationView {
+        let (store, writer) = database::open(DatabaseConfigurationView {
             path: &path,
             busy_timeout: DatabaseBusyTimeout::from_milliseconds(1000).unwrap(),
             writer_queue_capacity: DatabaseWriterQueueCapacity::new(4).unwrap(),
@@ -336,7 +336,6 @@ mod tests {
         })
         .await
         .unwrap();
-        let (store, writer) = bootstrapped.into_store(4);
         let metrics = Metrics::new(&store.health.metrics).unwrap();
         let collector = MetricsCollector::new(
             metrics.clone(),

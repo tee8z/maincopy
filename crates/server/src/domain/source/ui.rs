@@ -31,7 +31,7 @@ use crate::{
         request_id::RequestId,
         ui::{self as admin_ui, PageKind},
     },
-    database::store::{DatabaseCommandError, DatabaseMutationError},
+    database::{DatabaseCommandError, DatabaseMutationError},
     domain::auth::store::{AdminMutationKey, AuditPrincipalReference, MutationAuditContext},
     source_sync::{SourceControlError, SourceSyncHandle},
 };

@@ -10,7 +10,7 @@ use tokio::{task::JoinError, time::MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    database::store::{DatabaseAdmissionError, DatabaseCommandError, DatabaseMutationError},
+    database::{DatabaseAdmissionError, DatabaseCommandError, DatabaseMutationError},
     domain::publication::{
         SourceCommit,
         activation::{

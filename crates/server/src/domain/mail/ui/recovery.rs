@@ -18,12 +18,10 @@ use crate::{
         request_id::RequestId,
         ui::{self as admin_ui, PageKind},
     },
+    database::SubscriberMutationError,
     domain::{
         auth::store::AdminMutationKey,
-        mail::subscriber::{
-            FeedbackHealth, ResetSubscriberConsent, SubscriberCommandError,
-            store::SubscriberMutationError,
-        },
+        mail::subscriber::{FeedbackHealth, ResetSubscriberConsent, SubscriberCommandError},
     },
 };
 

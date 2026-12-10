@@ -1,18 +1,25 @@
 //! Read-only database pressure sampling; WAL checkpoint writes remain with the sole writer.
-use std::{io, path::PathBuf, time::Duration};
+use std::{
+    io,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use sqlx::SqlitePool;
 use thiserror::Error;
-use tokio::sync::mpsc;
 
-use super::store::Mutation;
 use crate::metrics::DatabaseMetrics;
 
 #[derive(Clone)]
 pub(crate) struct DatabaseHealth {
     pub(crate) metrics: DatabaseMetrics,
     readers: SqlitePool,
-    mutations: mpsc::Sender<Mutation>,
+    active_writes: Arc<AtomicUsize>,
+    queue_capacity: usize,
     wal_path: PathBuf,
 }
 
@@ -20,24 +27,24 @@ impl DatabaseHealth {
     pub(super) fn new(
         metrics: DatabaseMetrics,
         readers: SqlitePool,
-        mutations: mpsc::Sender<Mutation>,
+        active_writes: Arc<AtomicUsize>,
+        queue_capacity: usize,
         wal_path: PathBuf,
     ) -> Self {
         Self {
             metrics,
             readers,
-            mutations,
+            active_writes,
+            queue_capacity,
             wal_path,
         }
     }
 
     pub(crate) async fn sample(&self) -> Result<(), DatabaseHealthError> {
-        self.metrics
-            .queue_capacity
-            .set(self.mutations.max_capacity() as i64);
+        self.metrics.queue_capacity.set(self.queue_capacity as i64);
         self.metrics
             .queue_depth
-            .set((self.mutations.max_capacity() - self.mutations.capacity()) as i64);
+            .set(queued_write_depth(self.active_writes.load(Ordering::Acquire)) as i64);
         self.metrics
             .pool_connections
             .set(i64::from(self.readers.size()));
@@ -58,6 +65,11 @@ impl DatabaseHealth {
             .set(i64::try_from(wal_bytes).unwrap_or(i64::MAX));
         Ok(())
     }
+}
+
+/// Converts active writes (up to 1 executing on the sole writer + queued) into queue depth.
+pub(super) const fn queued_write_depth(active: usize) -> usize {
+    active.saturating_sub(1)
 }
 
 #[derive(Debug, Error)]
@@ -81,9 +93,15 @@ mod tests {
         let wal = root.path().join("maincopy.db-wal");
         std::fs::write(&wal, [0; 512]).unwrap();
         let readers = SqlitePool::connect("sqlite::memory:").await.unwrap();
-        let (mutations, _receiver) = mpsc::channel(8);
+        let active_writes = Arc::new(AtomicUsize::new(0));
         let metrics = DatabaseMetrics::new().unwrap();
-        let health = DatabaseHealth::new(metrics.clone(), readers.clone(), mutations, wal.clone());
+        let health = DatabaseHealth::new(
+            metrics.clone(),
+            readers.clone(),
+            Arc::clone(&active_writes),
+            8,
+            wal.clone(),
+        );
         let held = readers.acquire().await.unwrap();
         health.sample().await.unwrap();
         assert_eq!(metrics.pool_connections.get(), 1);
@@ -91,6 +109,9 @@ mod tests {
         assert_eq!(metrics.queue_depth.get(), 0);
         assert_eq!(metrics.queue_capacity.get(), 8);
         assert_eq!(metrics.wal_bytes.get(), 512);
+        active_writes.store(3, Ordering::Release);
+        health.sample().await.unwrap();
+        assert_eq!(metrics.queue_depth.get(), 2);
         drop(held);
         std::fs::remove_file(&wal).unwrap();
         health.sample().await.unwrap();
@@ -104,11 +125,11 @@ mod tests {
         let parent = root.path().join("regular-file");
         std::fs::write(&parent, []).unwrap();
         let readers = SqlitePool::connect("sqlite::memory:").await.unwrap();
-        let (mutations, _receiver) = mpsc::channel(1);
         let health = DatabaseHealth::new(
             DatabaseMetrics::new().unwrap(),
             readers.clone(),
-            mutations,
+            Arc::new(AtomicUsize::new(0)),
+            1,
             parent.join("wal"),
         );
         assert!(matches!(

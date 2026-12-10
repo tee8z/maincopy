@@ -43,16 +43,15 @@ use super::{
     request_id::RequestId,
 };
 use crate::{
-    database::store::DatabaseAdmissionError,
+    database::{AuthMutationError, DatabaseAdmissionError},
     domain::auth::{
         CanonicalUsername, NostrPublicKey, PasswordHashingError,
         store::{
             AdminAuditOutcome, AdminMutationKey, AuditPrincipalReference, AuthCommandError,
-            AuthLoadError, AuthMutationError, CreateUser, HumanCredentialKind,
-            MutationAuditContext, NewHumanCredential, PutHumanCredential, RegisterAgentCredential,
-            RemoveHumanCredential, ReplaceAgentScopes, ReplaceUserRoles, RevokeAgentCredential,
-            SetUserStatus, StoredAdminAuditEvent, StoredAgentCredential, StoredHumanCredential,
-            StoredUser,
+            AuthLoadError, CreateUser, HumanCredentialKind, MutationAuditContext,
+            NewHumanCredential, PutHumanCredential, RegisterAgentCredential, RemoveHumanCredential,
+            ReplaceAgentScopes, ReplaceUserRoles, RevokeAgentCredential, SetUserStatus,
+            StoredAdminAuditEvent, StoredAgentCredential, StoredHumanCredential, StoredUser,
         },
     },
     domain::publication::activation::{PublicationCoordinatorHandle, UserStatusTransitionError},

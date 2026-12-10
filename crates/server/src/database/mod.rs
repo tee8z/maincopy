@@ -1,77 +1,62 @@
-//! SQLite schema bootstrap and single-writer ownership.
+//! SQLite schema bootstrap and single-writer ownership via `sole-writer`.
 
+pub(crate) mod db;
 pub(crate) mod fingerprint;
 pub(crate) mod health;
 pub(crate) mod restore;
-pub(crate) mod store;
 mod writer;
 
-pub(crate) use store::DatabaseStore;
+pub(crate) use db::{
+    AuthMutationError, AuthStore, CampaignMutationError, CampaignStore, DatabaseAdmissionError,
+    DatabaseCommandError, DatabaseMutationError, DatabaseStore, ProfileMutationError, ProfileStore,
+    PublicationStore, ReleaseMutationError, SharingMutationError, SharingStore, SourceStore,
+    SubscriberMutationError, SubscriberStore,
+};
+pub(crate) use writer::DatabaseWriter;
 
 use std::{
     fs::{self, File, OpenOptions, TryLockError},
     io,
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 
-use crate::metrics::DatabaseMetrics;
+use sole_writer::OpenOptions as SoleWriterOpenOptions;
 use sqlx::{
     ConnectOptions as _, Connection as _, SqliteConnection,
     migrate::{MigrateError, Migrator},
-    sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions},
+    sqlite::{SqliteConnectOptions, SqlitePool},
 };
 use thiserror::Error;
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     config::DatabaseConfigurationView,
+    metrics::DatabaseMetrics,
     process_lock::{open_private_file, prepare_private_directory},
     restore::{RestoreError, reject_unaccepted_candidate},
 };
+use db::DbHandle;
+use health::DatabaseHealth;
+use writer::{FatalState, MetricsObserver, OwnershipLock};
 
 const APPLICATION_ID: i64 = 0x4D43_5059;
 const MINIMUM_SAFE_SQLITE_VERSION: (u64, u64, u64) = (3, 51, 3);
 
 static MIGRATOR: Migrator = sqlx::migrate!();
 
-/// Owns the connection and database lock until startup creates the writer task.
-pub(crate) struct BootstrappedDatabase {
-    _writer: SqliteConnection,
-    _readers: SqlitePool,
-    _ownership_lock: File,
-    metrics: DatabaseMetrics,
-    wal_path: PathBuf,
-}
-
-impl BootstrappedDatabase {
-    #[cfg(test)]
-    pub(crate) async fn close(self) -> Result<(), sqlx::Error> {
-        let Self {
-            _writer,
-            _readers,
-            _ownership_lock,
-            metrics: _,
-            wal_path: _,
-        } = self;
-        _readers.close().await;
-        let result = _writer.close().await;
-        if result.is_err() {
-            tracing::error!("database writer close failed");
-        }
-        if let Err(error) = _ownership_lock.unlock() {
-            tracing::error!(%error, "database ownership unlock failed");
-        }
-        drop(_ownership_lock);
-        result
-    }
-}
-
-pub(crate) async fn bootstrap(
+/// Opens and migrates the database under Maincopy's file-ownership and preflight
+/// invariants, then hands runtime ownership to `sole-writer`.
+pub(crate) async fn open(
     configuration: DatabaseConfigurationView<'_>,
-) -> Result<BootstrappedDatabase, DatabaseStartupError> {
+) -> Result<(DatabaseStore, DatabaseWriter), DatabaseStartupError> {
     reject_unaccepted_candidate(configuration.path).map_err(|source| {
         DatabaseStartupError::RestoreAcceptance {
             source: Box::new(source),
@@ -80,130 +65,178 @@ pub(crate) async fn bootstrap(
     let metrics =
         DatabaseMetrics::new().map_err(|source| DatabaseStartupError::Metrics { source })?;
     prepare_database_parent(configuration.path)?;
-    let ownership_lock = acquire_database_lock(configuration.path)?;
+    let mut ownership_lock = OwnershipLock::new(acquire_database_lock(configuration.path)?);
     let expected_file = prepare_database_file(configuration.path)?;
-
     let identity = preflight_database(configuration.path, expected_file).await?;
-    let options = SqliteConnectOptions::new()
-        .disable_statement_logging()
-        .filename(configuration.path)
-        .create_if_missing(false)
-        .foreign_keys(true)
-        .busy_timeout(configuration.busy_timeout.get());
-    let mut writer = options
-        .connect()
-        .await
-        .map_err(|source| DatabaseStartupError::OpenWriter { source })?;
-    let initialization =
-        initialize_connections(configuration, expected_file, identity, &mut writer).await;
-    let readers = match initialization {
-        Ok(readers) => readers,
-        Err(error) => {
-            if writer.close().await.is_err() {
-                tracing::error!("database writer close failed during bootstrap rollback");
-            }
-            if let Err(unlock_error) = ownership_lock.unlock() {
-                tracing::error!(error = %unlock_error, "database ownership unlock failed during bootstrap rollback");
-            }
-            drop(ownership_lock);
-            return Err(error);
-        }
-    };
 
-    let mut wal_path = configuration.path.as_os_str().to_owned();
-    wal_path.push("-wal");
-    Ok(BootstrappedDatabase {
-        metrics,
-        wal_path: PathBuf::from(wal_path),
-        _writer: writer,
-        _readers: readers,
-        _ownership_lock: ownership_lock,
-    })
-}
-
-/// Initialize the verified writer and readers before handing ownership to runtime tasks.
-async fn initialize_connections(
-    configuration: DatabaseConfigurationView<'_>,
-    expected_file: ExpectedFile,
-    identity: DatabaseIdentity,
-    writer: &mut SqliteConnection,
-) -> Result<SqlitePool, DatabaseStartupError> {
-    verify_opened_file(configuration.path, expected_file)?;
-    if matches!(identity, DatabaseIdentity::Empty) {
-        mark_database_as_maincopy(writer).await?;
-    }
-    configure_connection(writer, configuration.busy_timeout.get()).await?;
-    MIGRATOR
-        .run(&mut *writer)
-        .await
-        .map_err(map_migration_error)?;
-    verify_foreign_keys(writer).await?;
-    open_read_pool(configuration).await
-}
-
-async fn open_read_pool(
-    configuration: DatabaseConfigurationView<'_>,
-) -> Result<SqlitePool, DatabaseStartupError> {
     let max_connections = u32::try_from(configuration.read_pool_size.get()).map_err(|_| {
         DatabaseStartupError::ConfigurationMismatch {
             setting: "read_pool_size",
         }
     })?;
-    let options = SqliteConnectOptions::new()
-        .disable_statement_logging()
-        .filename(configuration.path)
-        .create_if_missing(false)
-        .read_only(true)
-        .foreign_keys(true)
-        .busy_timeout(configuration.busy_timeout.get())
-        .pragma("trusted_schema", "OFF")
-        .pragma("ignore_check_constraints", "OFF")
-        .pragma("query_only", "ON")
-        .pragma("cell_size_check", "ON")
-        .pragma("locking_mode", "NORMAL");
-    let pool = SqlitePoolOptions::new()
-        .min_connections(1)
-        .max_connections(max_connections)
-        .connect_with(options)
-        .await
-        .map_err(|source| DatabaseStartupError::OpenReaders { source })?;
+    let capacity = configuration.writer_queue_capacity.get();
+    let busy_timeout = configuration.busy_timeout.get();
+    let open_options = SoleWriterOpenOptions::new(configuration.path, capacity)
+        .reader_max_connections(max_connections)
+        .lock_wait(busy_timeout);
 
-    let verification = async {
-        let mut reader = pool
-            .acquire()
-            .await
-            .map_err(|source| DatabaseStartupError::OpenReaders { source })?;
-        verify_integer_pragma(&mut reader, "PRAGMA foreign_keys", 1, "foreign_keys").await?;
-        verify_integer_pragma(&mut reader, "PRAGMA trusted_schema", 0, "trusted_schema").await?;
-        verify_integer_pragma(
-            &mut reader,
-            "PRAGMA ignore_check_constraints",
-            0,
-            "ignore_check_constraints",
-        )
-        .await?;
-        verify_integer_pragma(&mut reader, "PRAGMA query_only", 1, "query_only").await?;
-        verify_integer_pragma(&mut reader, "PRAGMA cell_size_check", 1, "cell_size_check").await?;
-        verify_text_pragma(&mut reader, "PRAGMA locking_mode", "normal", "locking_mode").await?;
-        let expected_timeout = i64::try_from(configuration.busy_timeout.get().as_millis())
-            .map_err(|_| DatabaseStartupError::ConfigurationMismatch {
-                setting: "busy_timeout",
-            })?;
-        verify_integer_pragma(
-            &mut reader,
-            "PRAGMA busy_timeout",
-            expected_timeout,
-            "busy_timeout",
-        )
-        .await
-    }
-    .await;
+    let fatal = Arc::new(FatalState::new(metrics.clone()));
+    let closed = Arc::new(AtomicBool::new(false));
+    let active_writes = Arc::new(AtomicUsize::new(0));
+    let suppress_tx_metrics = Arc::new(AtomicBool::new(false));
+    let observer: Arc<dyn sole_writer::WriterObserver> = Arc::new(MetricsObserver::new(
+        metrics.clone(),
+        Arc::clone(&active_writes),
+        Arc::clone(&fatal),
+        Arc::clone(&closed),
+        Arc::clone(&suppress_tx_metrics),
+    ));
 
-    if let Err(error) = verification {
-        pool.close().await;
+    let migrated = Arc::new(AtomicBool::new(false));
+    let migrated_flag = Arc::clone(&migrated);
+    let db_path = configuration.path.to_path_buf();
+    let (sole_db, raw_writer) = match sole_writer::Database::open(
+        open_options,
+        async move |writer: &mut SqliteConnection| {
+            initialize_writer_connection(&db_path, expected_file, identity, busy_timeout, writer)
+                .await?;
+            migrated_flag.store(true, Ordering::Release);
+            Ok(())
+        },
+        observer,
+    )
+    .await
+    {
+        Ok(opened) => opened,
+        Err(error) => {
+            if let Err(unlock_error) = ownership_lock.unlock() {
+                tracing::error!(
+                    error = %unlock_error,
+                    "database ownership unlock failed during startup rollback"
+                );
+            }
+            let migrated = migrated.load(Ordering::Acquire);
+            let error = match error.downcast::<DatabaseStartupError>() {
+                Ok(startup) => return Err(startup),
+                Err(error) => error,
+            };
+            let error = match error.downcast::<sqlx::Error>() {
+                Ok(source) => {
+                    return Err(if migrated {
+                        DatabaseStartupError::OpenReaders { source }
+                    } else {
+                        DatabaseStartupError::OpenWriter { source }
+                    });
+                }
+                Err(error) => error,
+            };
+            let error = match error.downcast::<io::Error>() {
+                Ok(source) => return Err(DatabaseStartupError::PathPreparation { source }),
+                Err(error) => error,
+            };
+            let source = sqlx::Error::Protocol(error.to_string());
+            return Err(if migrated {
+                DatabaseStartupError::OpenReaders { source }
+            } else {
+                DatabaseStartupError::OpenWriter { source }
+            });
+        }
+    };
+
+    if let Err(error) = verify_read_pool(sole_db.readers(), busy_timeout).await {
+        drop(sole_db);
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        if let Err(close_error) = raw_writer.run(cancel).await {
+            tracing::error!(
+                error = %close_error,
+                "database writer close failed after reader verification failure"
+            );
+        }
+        if let Err(unlock_error) = ownership_lock.unlock() {
+            tracing::error!(
+                error = %unlock_error,
+                "database ownership unlock failed after reader verification failure"
+            );
+        }
         return Err(error);
     }
-    Ok(pool)
+
+    let mut wal_path = configuration.path.as_os_str().to_owned();
+    wal_path.push("-wal");
+    let (handle, weak_live) = DbHandle::live(sole_db, Arc::clone(&fatal), Arc::clone(&closed));
+    let readers = handle.readers().clone();
+    metrics.queue_capacity.set(capacity as i64);
+    let health = DatabaseHealth::new(
+        metrics.clone(),
+        readers,
+        active_writes,
+        capacity,
+        PathBuf::from(wal_path),
+    );
+    let store = DatabaseStore::new(handle, health);
+    let writer = DatabaseWriter::new(
+        raw_writer,
+        weak_live,
+        ownership_lock,
+        metrics,
+        fatal,
+        closed,
+        suppress_tx_metrics,
+    );
+    Ok((store, writer))
+}
+
+/// Initializes the verified writable connection inside `sole_writer::Database::open`.
+async fn initialize_writer_connection(
+    path: &Path,
+    expected_file: ExpectedFile,
+    identity: DatabaseIdentity,
+    busy_timeout: Duration,
+    writer: &mut SqliteConnection,
+) -> Result<(), DatabaseStartupError> {
+    verify_opened_file(path, expected_file)?;
+    if matches!(identity, DatabaseIdentity::Empty) {
+        mark_database_as_maincopy(writer).await?;
+    }
+    configure_connection(writer, busy_timeout).await?;
+    MIGRATOR
+        .run(&mut *writer)
+        .await
+        .map_err(map_migration_error)?;
+    verify_foreign_keys(writer).await
+}
+
+async fn verify_read_pool(
+    pool: &SqlitePool,
+    busy_timeout: Duration,
+) -> Result<(), DatabaseStartupError> {
+    let mut reader = pool
+        .acquire()
+        .await
+        .map_err(|source| DatabaseStartupError::OpenReaders { source })?;
+    verify_integer_pragma(&mut reader, "PRAGMA foreign_keys", 1, "foreign_keys").await?;
+    verify_integer_pragma(
+        &mut reader,
+        "PRAGMA ignore_check_constraints",
+        0,
+        "ignore_check_constraints",
+    )
+    .await?;
+    verify_integer_pragma(&mut reader, "PRAGMA query_only", 1, "query_only").await?;
+    verify_text_pragma(&mut reader, "PRAGMA locking_mode", "normal", "locking_mode").await?;
+    let expected_timeout = i64::try_from(busy_timeout.as_millis()).map_err(|_| {
+        DatabaseStartupError::ConfigurationMismatch {
+            setting: "busy_timeout",
+        }
+    })?;
+    verify_integer_pragma(
+        &mut reader,
+        "PRAGMA busy_timeout",
+        expected_timeout,
+        "busy_timeout",
+    )
+    .await
 }
 
 fn prepare_database_parent(path: &Path) -> Result<(), DatabaseStartupError> {
@@ -495,18 +528,9 @@ async fn configure_connection(
     connection: &mut SqliteConnection,
     busy_timeout: Duration,
 ) -> Result<(), DatabaseStartupError> {
-    let journal_mode: String = sqlx::query_scalar("PRAGMA journal_mode = WAL")
-        .fetch_one(&mut *connection)
-        .await
-        .map_err(|source| DatabaseStartupError::Configure { source })?;
-    if !journal_mode.eq_ignore_ascii_case("wal") {
-        return Err(DatabaseStartupError::ConfigurationMismatch {
-            setting: "journal_mode",
-        });
-    }
+    verify_text_pragma(connection, "PRAGMA journal_mode", "wal", "journal_mode").await?;
 
     for statement in [
-        "PRAGMA synchronous = NORMAL",
         "PRAGMA secure_delete = ON",
         "PRAGMA foreign_keys = ON",
         "PRAGMA trusted_schema = OFF",
@@ -520,7 +544,8 @@ async fn configure_connection(
             .map_err(|source| DatabaseStartupError::Configure { source })?;
     }
 
-    verify_integer_pragma(connection, "PRAGMA synchronous", 1, "synchronous").await?;
+    // `sole-writer` configures WAL + FULL synchronous durability (`2`) on open.
+    verify_integer_pragma(connection, "PRAGMA synchronous", 2, "synchronous").await?;
     verify_integer_pragma(connection, "PRAGMA secure_delete", 1, "secure_delete").await?;
     verify_integer_pragma(connection, "PRAGMA foreign_keys", 1, "foreign_keys").await?;
     verify_integer_pragma(connection, "PRAGMA trusted_schema", 0, "trusted_schema").await?;

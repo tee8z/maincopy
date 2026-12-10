@@ -47,17 +47,16 @@ use super::{
     request_id::RequestId,
 };
 use crate::{
-    database::store::DatabaseAdmissionError,
+    database::{AuthMutationError, AuthStore, DatabaseAdmissionError},
     domain::auth::{
         Argon2idPolicy, CanonicalUsername, CsrfToken, LoginChallenge, MAX_NIP98_EVENT_BYTES,
         Nip98Payload, Nip98Request, PasswordVerification, PasswordVerificationError, SessionToken,
         TokenGenerationError,
         store::{
             AcceptAgentProof, AdminAuditFailureOutcome, AuditPrincipalReference, AuthCommandError,
-            AuthLoadError, AuthMutationError, AuthStore, ConfiguredLoginProviders,
-            CreateBrowserSession, CreateLoginChallenge, RecordAdminAuditFailure,
-            RevokeBrowserSession, SessionAuditContext, SessionAuthenticationEvidence,
-            StoredBrowserSession,
+            AuthLoadError, ConfiguredLoginProviders, CreateBrowserSession, CreateLoginChallenge,
+            RecordAdminAuditFailure, RevokeBrowserSession, SessionAuditContext,
+            SessionAuthenticationEvidence, StoredBrowserSession,
         },
         verify_nip98_event,
     },
@@ -1449,7 +1448,7 @@ mod tests {
             DatabaseBusyTimeout, DatabaseConfigurationView, DatabaseReadPoolSize,
             DatabaseWriterQueueCapacity,
         },
-        database::{self, store::DatabaseStore},
+        database::{self, DatabaseStore},
         domain::auth::{
             NIP98_EVENT_KIND, NostrPublicKey,
             store::{
@@ -1484,10 +1483,7 @@ mod tests {
         async fn start() -> Self {
             let root = tempfile::tempdir().unwrap();
             let path = root.path().join("state/maincopy.db");
-            let database = database::bootstrap(database_configuration(&path))
-                .await
-                .unwrap();
-            let (store, writer) = database.into_store(64);
+            let (store, writer) = database::open(database_configuration(&path)).await.unwrap();
             let shutdown = CancellationToken::new();
             let writer_shutdown = shutdown.clone();
             let writer = tokio::spawn(async move {

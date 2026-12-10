@@ -13,19 +13,19 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::{
-    database::store::{DatabaseCommandError, DatabaseMutationError},
+    database::{
+        AuthMutationError, AuthStore, DatabaseCommandError, DatabaseMutationError,
+        ProfileMutationError, ProfileStore, PublicationStore, ReleaseMutationError, SourceStore,
+    },
     domain::{
-        auth::store::{
-            AuthCommandError, AuthMutationError, AuthStore, SetUserStatus, UserMutationResult,
-        },
+        auth::store::{AuthCommandError, SetUserStatus, UserMutationResult},
         mail::campaign::CampaignContent,
         profile::{
-            ProfileCommandError, ProfileLoadError, ProfileMutationError, ProfileStore,
-            SetTipRecipient, StoredTipRecipientSetting, StoredUserProfile, TipRecipientProjection,
-            UpdateProfile,
+            ProfileCommandError, ProfileLoadError, SetTipRecipient, StoredTipRecipientSetting,
+            StoredUserProfile, TipRecipientProjection, UpdateProfile,
         },
         sharing::teaser::Teaser,
-        source::store::{ApplyManagedSourceCatalog, SourceStore},
+        source::store::ApplyManagedSourceCatalog,
     },
     frontend_assets::FrontendAssetManifest,
     render::{
@@ -39,10 +39,10 @@ use super::store::{
     ActivationIntent, BeginPublishNow, BeginScheduledActivation, BegunPublication, BlockScheduled,
     ChangeRelease, CommandIdempotencyKey, CompletedPublication, FinishPublication,
     FinishedPublication, IndexContentCatalog, LookupPublishNow, LookupSchedulePublication,
-    ObservedPostRevision, PublicationRouteOwnershipError, PublicationStore, PublishNowLookupError,
-    PublishNowState, RecoverablePublicationActivation, ReleaseChangeReceipt, ReleaseCommandError,
-    ReleaseLoadError, ReleaseMutationError, ReleaseView, SchedulePublication,
-    SchedulePublicationLookupError, SchedulePublicationReplay, ScheduledPublication, SiteHead,
+    ObservedPostRevision, PublicationRouteOwnershipError, PublishNowLookupError, PublishNowState,
+    RecoverablePublicationActivation, ReleaseChangeReceipt, ReleaseCommandError, ReleaseLoadError,
+    ReleaseView, SchedulePublication, SchedulePublicationLookupError, SchedulePublicationReplay,
+    ScheduledPublication, SiteHead,
 };
 use super::{
     ActivationBlockReason, CanonicalPublicationView, CanonicalState, PublicLedgerProjection,
@@ -2526,10 +2526,7 @@ mod tests {
     ) {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("state/maincopy.db");
-        let database = database::bootstrap(database_configuration(&path))
-            .await
-            .unwrap();
-        let (store, writer) = database.into_store(8);
+        let (store, writer) = database::open(database_configuration(&path)).await.unwrap();
         let shutdown = CancellationToken::new();
         let writer_shutdown = shutdown.clone();
         let task = tokio::spawn(async move {

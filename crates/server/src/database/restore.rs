@@ -9,15 +9,11 @@ use super::{
 use crate::{
     database::DatabaseStore,
     domain::{
-        auth::store::{AuthStore, invalidate_restored_credentials},
+        auth::store::invalidate_restored_credentials,
         mail::{
-            store::{CampaignStore, quarantine_restored_campaigns},
-            subscriber::store::{SubscriberStore, discard_restored_subscribers},
+            store::quarantine_restored_campaigns, subscriber::store::discard_restored_subscribers,
         },
-        profile::store::ProfileStore,
-        publication::store::PublicationStore,
-        sharing::store::{SharingStore, hold_restored_sharing},
-        source::store::SourceStore,
+        sharing::store::hold_restored_sharing,
     },
     metrics::DatabaseMetrics,
     restore::{RestoreError, RestoreSchema},
@@ -29,9 +25,9 @@ use sqlx::{
 use std::{
     fs::File,
     path::{Path, PathBuf},
+    sync::{Arc, atomic::AtomicUsize},
 };
 use time::OffsetDateTime;
-use tokio::sync::mpsc;
 use uuid::Uuid;
 
 pub(crate) struct RestoreInspection {
@@ -54,6 +50,7 @@ pub(crate) async fn inspect(path: &Path) -> Result<RestoreInspection, RestoreErr
         .read_only(true)
         .immutable(true)
         .foreign_keys(true)
+        .disable_statement_logging()
         .pragma("trusted_schema", "OFF")
         .pragma("query_only", "ON")
         .pragma("cell_size_check", "ON");
@@ -74,10 +71,8 @@ pub(crate) async fn inspect(path: &Path) -> Result<RestoreInspection, RestoreErr
     }
     // The private staged file remains under the offline restore's database lock.
     // Export inspects only the private host-job snapshot, never the live database.
-    // All queries use a read-only, query-only pool. A closed admission channel
-    // rejects accidental mutations before any writer or SQL operation exists.
-    let (mutations, receiver) = mpsc::channel(1);
-    drop(receiver);
+    // All queries use a read-only, immutable, query-only pool; the read-only
+    // facade rejects any accidental mutation without starting a writer.
     let metrics =
         DatabaseMetrics::new().map_err(|source| DatabaseStartupError::Metrics { source })?;
     let mut wal_path = path.as_os_str().to_owned();
@@ -85,19 +80,11 @@ pub(crate) async fn inspect(path: &Path) -> Result<RestoreInspection, RestoreErr
     let health = DatabaseHealth::new(
         metrics,
         readers.clone(),
-        mutations.clone(),
+        Arc::new(AtomicUsize::new(0)),
+        0,
         PathBuf::from(wal_path),
     );
-    let store = DatabaseStore {
-        auth: AuthStore::new(readers.clone(), mutations.clone()),
-        profiles: ProfileStore::new(readers.clone(), mutations.clone()),
-        publications: PublicationStore::new(readers.clone(), mutations.clone()),
-        source: SourceStore::new(readers.clone(), mutations.clone()),
-        mail: CampaignStore::new(readers.clone(), mutations.clone()),
-        subscribers: SubscriberStore::new(readers.clone(), mutations.clone()),
-        sharing: SharingStore::new(readers.clone(), mutations),
-        health,
-    };
+    let store = DatabaseStore::read_only(readers.clone(), health);
     if let Err(error) = store.mail.validate_all().await {
         readers.close().await;
         return Err(error.into());
@@ -376,12 +363,9 @@ mod tests {
             writer_queue_capacity: DatabaseWriterQueueCapacity::new(8).unwrap(),
             read_pool_size: DatabaseReadPoolSize::new(2).unwrap(),
         };
-        super::super::bootstrap(configuration)
-            .await
-            .unwrap()
-            .close()
-            .await
-            .unwrap();
+        let (store, writer) = super::super::open(configuration).await.unwrap();
+        writer.close().await.unwrap();
+        drop(store);
         let before = std::fs::read(&path).unwrap();
         inspect(&path).await.unwrap().close().await;
         assert_eq!(std::fs::read(&path).unwrap(), before);
