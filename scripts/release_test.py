@@ -131,6 +131,21 @@ class ArtifactTests(unittest.TestCase):
             release.write_json(wrong / "release.json", identity())
             with self.assertRaisesRegex(release.ReleaseError, "not built for"):
                 release.package_binaries(wrong, "x86_64-linux", binaries)
+
+            branch = root / "branch"
+            branch.mkdir()
+            release.package_binaries(branch, "aarch64-linux", binaries, version="1.2.3")
+            branch_archive = branch / "maincopy-1.2.3-aarch64-linux.tar.gz"
+            self.assertEqual(release.checksum(branch_archive), digests[0])
+            self.assertEqual(
+                (branch / "maincopy-1.2.3-aarch64-linux.tar.gz.sha256").read_text(),
+                f"{digests[0]}  maincopy-1.2.3-aarch64-linux.tar.gz\n",
+            )
+            with self.assertRaisesRegex(release.ReleaseError, "SemVer"):
+                release.package_binaries(
+                    branch, "aarch64-linux", binaries, version="not-a-version"
+                )
+
             (binaries / "maincopy").unlink()
             with self.assertRaisesRegex(release.ReleaseError, "binary set"):
                 release.package_binaries(wrong, "aarch64-linux", binaries)

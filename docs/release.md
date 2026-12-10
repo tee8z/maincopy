@@ -60,7 +60,9 @@ waits for a passing CI run on the tagged commit before it uploads anything.
 Each push to `master` runs the compile jobs as a warm pass. They save the Cargo
 and Nix caches, and nothing else writes them: pull requests cannot change what
 a release links. A release restores them and compiles only the workspace's own
-crates. A warm pass seals and publishes nothing.
+crates. The `x86_64-linux` binaries job also uploads an ephemeral
+`release-x86_64-linux` tarball artifact (`maincopy-<version>-x86_64-linux.tar.gz`)
+for branch deployments; a warm pass still seals and publishes nothing.
 
 ## Rehearse a release
 
