@@ -83,13 +83,11 @@ pub(crate) async fn open(
     let fatal = Arc::new(FatalState::new(metrics.clone()));
     let closed = Arc::new(AtomicBool::new(false));
     let active_writes = Arc::new(AtomicUsize::new(0));
-    let suppress_tx_metrics = Arc::new(AtomicBool::new(false));
     let observer: Arc<dyn sole_writer::WriterObserver> = Arc::new(MetricsObserver::new(
         metrics.clone(),
         Arc::clone(&active_writes),
         Arc::clone(&fatal),
         Arc::clone(&closed),
-        Arc::clone(&suppress_tx_metrics),
     ));
 
     let migrated = Arc::new(AtomicBool::new(false));
@@ -182,7 +180,6 @@ pub(crate) async fn open(
         metrics,
         fatal,
         closed,
-        suppress_tx_metrics,
     );
     Ok((store, writer))
 }
