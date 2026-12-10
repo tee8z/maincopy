@@ -209,6 +209,21 @@ jobs:
           path: ${{ runner.temp }}/bin/
           if-no-files-found: error
           retention-days: 30
+      - if: github.event_name == 'push' && matrix.system == 'x86_64-linux'
+        name: Package Linux binaries for branch deployment
+        run: |
+          mkdir -p "$RUNNER_TEMP/package"
+          python3 scripts/release.py binaries --workspace-version \
+            --artifacts "$RUNNER_TEMP/package" \
+            --system "${{ matrix.system }}" \
+            --bin-dir "$RUNNER_TEMP/bin"
+      - if: github.event_name == 'push' && matrix.system == 'x86_64-linux'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-${{ matrix.system }}
+          path: ${{ runner.temp }}/package/
+          if-no-files-found: error
+          retention-days: 7
 
   # The Nix package for each system, which includes its test suite, and its
   # closure inventory. The flake checks (clippy, formatting, the NixOS VM

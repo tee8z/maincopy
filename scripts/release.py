@@ -448,12 +448,18 @@ def elf_machine(path):
     return int.from_bytes(header[18:20], "little")
 
 
-def package_binaries(directory, system, binaries):
+def package_binaries(directory, system, binaries, version=None):
     """Archive one system's executables reproducibly beside the candidate."""
     require(system in SYSTEMS, "unsupported binary system")
-    identity = read_json(directory / "release.json")
-    validate_identity(identity)
-    version = identity["version"]
+    if version is None:
+        identity = read_json(directory / "release.json")
+        validate_identity(identity)
+        version = identity["version"]
+    else:
+        require(
+            isinstance(version, str) and VERSION.fullmatch(version),
+            "version must be SemVer without build metadata",
+        )
     require(
         {path.name for path in binaries.iterdir()} == set(BINARIES),
         "binary set differs from the released executables",
@@ -827,6 +833,11 @@ def main():
     binaries.add_argument("--artifacts", required=True, type=Path)
     binaries.add_argument("--system", required=True)
     binaries.add_argument("--bin-dir", required=True, type=Path)
+    binaries.add_argument(
+        "--workspace-version",
+        action="store_true",
+        help="package using the workspace version without release.json",
+    )
     inventory = subcommands.add_parser("nix-inventory")
     inventory.add_argument("--output-path", required=True)
     inventory.add_argument("--system", required=True)
@@ -864,7 +875,8 @@ def main():
             lambda url, **options: request_json(url, token=token, **options),
         )
     elif args.operation == "binaries":
-        package_binaries(args.artifacts, args.system, args.bin_dir)
+        version = workspace_version() if args.workspace_version else None
+        package_binaries(args.artifacts, args.system, args.bin_dir, version=version)
     elif args.operation == "nix-inventory":
         nix_inventory(args.output_path, args.system, args.output)
 
