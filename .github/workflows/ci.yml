@@ -17,28 +17,125 @@ permissions:
   contents: read
 
 jobs:
-  # The flake's checks, split across runners so they build in parallel instead
-  # of queueing on one. Each job restores the Nix store that master's build job
-  # saved, so the compiled dependencies are substituted rather than rebuilt.
-  # The lint job fails if a check is added to the flake but to no job here.
-  nix:
-    name: Nix ${{ matrix.name }}
+  changes:
+    name: Detect Changed Paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      rust: >-
+        ${{ github.event_name != 'pull_request'
+          || github.event.pull_request.changed_files >= 3000
+          || steps.filter.outputs.rust == 'true' }}
+      cli_or_shared: >-
+        ${{ github.event_name != 'pull_request'
+          || github.event.pull_request.changed_files >= 3000
+          || steps.filter.outputs.cli_or_shared == 'true' }}
+      nix_or_deploy: >-
+        ${{ github.event_name != 'pull_request'
+          || github.event.pull_request.changed_files >= 3000
+          || steps.filter.outputs.nix_or_deploy == 'true' }}
+      deployment_vm: >-
+        ${{ github.event_name != 'pull_request'
+          || github.event.pull_request.changed_files >= 3000
+          || steps.filter.outputs.deployment_vm == 'true' }}
+      release: >-
+        ${{ github.event_name != 'pull_request'
+          || github.event.pull_request.changed_files >= 3000
+          || steps.filter.outputs.release == 'true' }}
+      ui: >-
+        ${{ github.event_name != 'pull_request'
+          || github.event.pull_request.changed_files >= 3000
+          || steps.filter.outputs.ui == 'true' }}
+      dev_scripts: >-
+        ${{ github.event_name != 'pull_request'
+          || github.event.pull_request.changed_files >= 3000
+          || steps.filter.outputs.dev_scripts == 'true' }}
+    steps:
+      - name: Check out repository
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Detect changed paths
+        if: github.event_name == 'pull_request'
+        id: filter
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        with:
+          token: ${{ github.token }}
+          filters: |
+            rust:
+              - 'crates/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'LICENSE'
+              - 'flake.nix'
+              - 'flake.lock'
+              - '.github/workflows/ci.yml'
+            cli_or_shared:
+              - 'crates/cli/**'
+              - 'crates/shared/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - '.github/workflows/ci.yml'
+            nix_or_deploy:
+              - 'nix/**'
+              - 'deploy/**'
+              - 'LICENSE'
+              - 'flake.nix'
+              - 'flake.lock'
+              - '.github/workflows/ci.yml'
+            deployment_vm:
+              - 'nix/**'
+              - 'deploy/**'
+              - 'crates/shared/**'
+              - 'crates/markdown-compiler/**'
+              - 'crates/diagram-renderer/**'
+              - 'crates/server/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'LICENSE'
+              - 'flake.nix'
+              - 'flake.lock'
+              - '.github/workflows/ci.yml'
+            release:
+              - 'scripts/release*.py'
+              - '.github/workflows/release.yml'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'LICENSE'
+              - 'flake.nix'
+              - 'flake.lock'
+              - '.github/workflows/ci.yml'
+            ui:
+              - 'crates/server/frontend/**'
+              - 'flake.nix'
+              - 'flake.lock'
+              - '.github/workflows/ci.yml'
+            dev_scripts:
+              - 'dev/**'
+              - 'Justfile'
+              - 'scripts/dev*.sh'
+              - 'scripts/reset-dev.sh'
+              - 'scripts/test-dev*.sh'
+              - 'scripts/test-reset-dev.sh'
+              - 'flake.nix'
+              - 'flake.lock'
+              - '.github/workflows/ci.yml'
+
+  # Builds Maincopy and verifies packaged binaries (plus deployment-module when
+  # Nix/deploy inputs change or on master). Only this job on master saves the
+  # Nix store cache that other jobs restore.
+  nix-build:
+    name: Nix build
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: build
-            checks: build package-binaries deployment-module deployment-vm
-            saves: true
-          - name: tests
-            checks: tests
-          - name: clippy
-            checks: clippy
-          - name: lint
-            checks: formatting nix-formatting browser-signin development-gateway
-
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.nix_or_deploy == 'true'
     steps:
       - name: Check out repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -46,15 +143,13 @@ jobs:
       - name: Install Nix
         uses: DeterminateSystems/determinate-nix-action@61cbfe2efc2d4e7a8a6d56967c3c1058e846c858 # v3.21.9
 
-      # Only the build job on master saves: it holds the dependencies and the
-      # workspace every other job needs.
       - name: Cache the Nix store
         uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
         with:
           primary-key: nix-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.lock', 'Cargo.lock', '**/Cargo.toml', 'flake.nix', 'nix/**') }}
           restore-prefixes-first-match: nix-${{ runner.os }}-${{ runner.arch }}-
-          save: ${{ matrix.saves == true && github.event_name == 'push' && github.ref == 'refs/heads/master' }}
-          purge: ${{ matrix.saves == true && github.event_name == 'push' && github.ref == 'refs/heads/master' }}
+          save: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
+          purge: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
           purge-prefixes: nix-${{ runner.os }}-${{ runner.arch }}-
           purge-created: 0
           purge-primary-key: never
@@ -76,8 +171,109 @@ jobs:
           EOF
           sudo apparmor_parser -r /etc/apparmor.d/maincopy-nix-bwrap
 
+      - name: Run build flake checks
+        env:
+          INCLUDE_DEPLOY_MODULE: ${{ needs.changes.outputs.nix_or_deploy }}
+        run: |
+          targets=(
+            ".#checks.x86_64-linux.build"
+            ".#checks.x86_64-linux.package-binaries"
+          )
+          if [ "$INCLUDE_DEPLOY_MODULE" = "true" ]; then
+            targets+=(".#checks.x86_64-linux.deployment-module")
+          fi
+          nix build --no-link --print-build-logs "${targets[@]}"
+
+      - name: Build Maincopy
+        run: nix build --print-build-logs
+
+  # Rust workspace tests and clippy checks, run in parallel.
+  nix:
+    name: Nix ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: tests
+            checks: tests
+          - name: clippy
+            checks: clippy
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Install Nix
+        uses: DeterminateSystems/determinate-nix-action@61cbfe2efc2d4e7a8a6d56967c3c1058e846c858 # v3.21.9
+
+      - name: Cache the Nix store
+        uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
+        with:
+          primary-key: nix-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.lock', 'Cargo.lock', '**/Cargo.toml', 'flake.nix', 'nix/**') }}
+          restore-prefixes-first-match: nix-${{ runner.os }}-${{ runner.arch }}-
+          save: false
+
+      - name: Report Nix evaluation settings
+        run: |
+          nix --version
+          nix config show eval-cores
+          nix config show max-call-depth
+
+      - name: Allow the Nix test sandbox to create user namespaces
+        run: |
+          sudo tee /etc/apparmor.d/maincopy-nix-bwrap > /dev/null <<'EOF'
+          abi <abi/4.0>,
+          include <tunables/global>
+          profile maincopy-nix-bwrap /nix/store/*-bubblewrap-*/bin/bwrap flags=(unconfined) {
+            userns,
+          }
+          EOF
+          sudo apparmor_parser -r /etc/apparmor.d/maincopy-nix-bwrap
+
+      - name: Run this job's flake checks
+        env:
+          CHECKS: ${{ matrix.checks }}
+        run: |
+          targets=()
+          for check in $CHECKS; do targets+=(".#checks.x86_64-linux.$check"); done
+          nix build --no-link --print-build-logs "${targets[@]}"
+
+  # Formatting, browser sign-in, and dev-script lint checks; also verifies that
+  # every check exported by flake.nix is assigned to a CI job.
+  nix-lint:
+    name: Nix lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    needs: [changes]
+    if: >-
+      needs.changes.outputs.rust == 'true'
+      || needs.changes.outputs.nix_or_deploy == 'true'
+      || needs.changes.outputs.ui == 'true'
+      || needs.changes.outputs.dev_scripts == 'true'
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Install Nix
+        uses: DeterminateSystems/determinate-nix-action@61cbfe2efc2d4e7a8a6d56967c3c1058e846c858 # v3.21.9
+
+      - name: Cache the Nix store
+        uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
+        with:
+          primary-key: nix-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.lock', 'Cargo.lock', '**/Cargo.toml', 'flake.nix', 'nix/**') }}
+          restore-prefixes-first-match: nix-${{ runner.os }}-${{ runner.arch }}-
+          save: false
+
+      - name: Report Nix evaluation settings
+        run: |
+          nix --version
+          nix config show eval-cores
+          nix config show max-call-depth
+
       - name: Every flake check belongs to one job
-        if: matrix.name == 'lint'
         env:
           ASSIGNED: build package-binaries deployment-module deployment-vm tests clippy formatting nix-formatting browser-signin development-gateway
         run: |
@@ -90,27 +286,79 @@ jobs:
             exit 1
           fi
 
-      - name: Run this job's flake checks
-        env:
-          CHECKS: ${{ matrix.checks }}
+      - name: Run lint flake checks
         run: |
-          targets=()
-          for check in $CHECKS; do targets+=(".#checks.x86_64-linux.$check"); done
-          nix build --no-link --print-build-logs "${targets[@]}"
+          nix build --no-link --print-build-logs \
+            .#checks.x86_64-linux.formatting \
+            .#checks.x86_64-linux.nix-formatting \
+            .#checks.x86_64-linux.browser-signin \
+            .#checks.x86_64-linux.development-gateway
+
+  # Full NixOS deployment VM check (skipped on docs, CLI, dev-script, and release-script PRs).
+  deployment-vm:
+    name: Nix deployment-vm
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    needs: [changes]
+    if: needs.changes.outputs.deployment_vm == 'true'
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Install Nix
+        uses: DeterminateSystems/determinate-nix-action@61cbfe2efc2d4e7a8a6d56967c3c1058e846c858 # v3.21.9
+
+      - name: Cache the Nix store
+        uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
+        with:
+          primary-key: nix-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.lock', 'Cargo.lock', '**/Cargo.toml', 'flake.nix', 'nix/**') }}
+          restore-prefixes-first-match: nix-${{ runner.os }}-${{ runner.arch }}-
+          save: false
+
+      - name: Allow the Nix test sandbox to create user namespaces
+        run: |
+          sudo tee /etc/apparmor.d/maincopy-nix-bwrap > /dev/null <<'EOF'
+          abi <abi/4.0>,
+          include <tunables/global>
+          profile maincopy-nix-bwrap /nix/store/*-bubblewrap-*/bin/bwrap flags=(unconfined) {
+            userns,
+          }
+          EOF
+          sudo apparmor_parser -r /etc/apparmor.d/maincopy-nix-bwrap
+
+      - name: Run deployment VM check
+        run: nix build --no-link --print-build-logs .#checks.x86_64-linux.deployment-vm
+
+  # Release script validation (skipped on docs, CLI, and server-only PRs).
+  release-test:
+    name: Release validation tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs: [changes]
+    if: needs.changes.outputs.release == 'true'
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Install Nix
+        uses: DeterminateSystems/determinate-nix-action@61cbfe2efc2d4e7a8a6d56967c3c1058e846c858 # v3.21.9
+
+      - name: Cache the Nix store
+        uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
+        with:
+          primary-key: nix-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.lock', 'Cargo.lock', '**/Cargo.toml', 'flake.nix', 'nix/**') }}
+          restore-prefixes-first-match: nix-${{ runner.os }}-${{ runner.arch }}-
+          save: false
 
       - name: Verify release signatures, checksums, and interrupted publication
-        if: matrix.name == 'build'
         run: nix develop --no-update-lock-file --command python3 scripts/release_test.py
-
-      - name: Build Maincopy
-        if: matrix.name == 'build'
-        run: nix build --print-build-logs
 
   windows:
     name: Windows client checks
     runs-on: windows-latest
     timeout-minutes: 20
-
+    needs: [changes]
+    if: needs.changes.outputs.cli_or_shared == 'true'
     steps:
       - name: Check out repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
