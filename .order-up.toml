@@ -1,0 +1,182 @@
+# What order up runs to verify changes to this repository. The controller reads
+# this file at the frozen base commit, so changes to it are reviewed by hand.
+version = 2
+
+[scope]
+cargo_workspace = true
+ignore = ["**/*.md", "docs/**"]
+escalate_all = [
+  "Cargo.toml",
+  "Cargo.lock",
+  "flake.nix",
+  "flake.lock",
+  "crates/server/migrations/**",
+]
+
+[stages.fmt]
+name = "Formatting"
+trigger = ["quick"]
+argv = ["nix", "develop", "--no-update-lock-file", "--command", "cargo", "fmt", "--all", "--check"]
+hours = 1
+jobs_per_shard = 2
+mem_per_shard_gb = 2
+paths = ["crates/**", "Cargo.toml", "Cargo.lock"]
+always_on = ["flake.nix", "flake.lock"]
+
+[stages.clippy]
+name = "Clippy"
+trigger = ["quick"]
+argv = [
+  "nix", "develop", "--no-update-lock-file", "--command",
+  "sh", "-c",
+  """
+set -eu
+set -f
+case "${ORDER_UP_TIER:-full}" in
+  scoped|quick|pr)
+    set -- ${ORDER_UP_CARGO_P_ARGS:-}
+    if [ "$#" -gt 0 ]; then
+      exec cargo clippy --locked --all-targets --all-features "$@" -- -D warnings
+    fi
+    ;;
+esac
+exec cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+""",
+]
+hours = 1
+jobs_per_shard = 6
+mem_per_shard_gb = 6
+paths = ["crates/**", "Cargo.toml", "Cargo.lock"]
+always_on = ["flake.nix", "flake.lock"]
+
+[stages.test]
+name = "Workspace tests"
+trigger = ["verification"]
+argv = [
+  "nix", "develop", "--no-update-lock-file", "--command",
+  "sh", "-c",
+  """
+set -eu
+set -f
+MAINCOPY_SSH_KEYGEN="$(command -v ssh-keygen)"
+export MAINCOPY_SSH_KEYGEN
+case "${ORDER_UP_TIER:-full}" in
+  scoped|quick|pr)
+    set -- ${ORDER_UP_CARGO_P_ARGS:-}
+    if [ "$#" -gt 0 ]; then
+      exec cargo test --locked --all-targets --all-features "$@"
+    fi
+    ;;
+esac
+exec cargo test --locked --workspace --all-targets --all-features
+""",
+]
+hours = 2
+jobs_per_shard = 6
+mem_per_shard_gb = 8
+paths = ["crates/**", "Cargo.toml", "Cargo.lock"]
+always_on = ["flake.nix", "flake.lock"]
+
+[stages.package-binaries]
+name = "Build and package binaries check"
+trigger = ["verification"]
+argv = [
+  "nix", "build", "--no-link", "--no-update-lock-file",
+  ".#checks.x86_64-linux.build",
+  ".#checks.x86_64-linux.package-binaries",
+]
+hours = 2
+jobs_per_shard = 6
+mem_per_shard_gb = 8
+paths = ["crates/**", "Cargo.toml", "Cargo.lock", "LICENSE", "flake.nix", "flake.lock"]
+always_on = ["flake.nix", "flake.lock"]
+
+[stages.browser-signin]
+name = "Admin browser sign-in tests"
+trigger = ["verification"]
+argv = ["nix", "build", "--no-link", "--no-update-lock-file", ".#checks.x86_64-linux.browser-signin"]
+hours = 1
+jobs_per_shard = 2
+mem_per_shard_gb = 2
+paths = ["crates/server/frontend/**"]
+always_on = ["flake.nix", "flake.lock"]
+
+[stages.dev-scripts]
+name = "Development gateway and shell script checks"
+trigger = ["verification"]
+argv = ["nix", "build", "--no-link", "--no-update-lock-file", ".#checks.x86_64-linux.development-gateway"]
+hours = 1
+jobs_per_shard = 2
+mem_per_shard_gb = 2
+paths = [
+  "dev/**",
+  "Justfile",
+  "scripts/dev*.sh",
+  "scripts/reset-dev.sh",
+  "scripts/test-dev*.sh",
+  "scripts/test-reset-dev.sh",
+]
+always_on = ["flake.nix", "flake.lock"]
+
+[stages.nix-checks]
+name = "Nix formatting and deployment module checks"
+trigger = ["verification"]
+argv = [
+  "nix", "build", "--no-link", "--no-update-lock-file",
+  ".#checks.x86_64-linux.nix-formatting",
+  ".#checks.x86_64-linux.deployment-module",
+]
+hours = 1
+jobs_per_shard = 4
+mem_per_shard_gb = 4
+paths = ["nix/**", "deploy/**", "flake.nix", "flake.lock"]
+always_on = ["flake.nix", "flake.lock"]
+
+[stages.deployment-vm]
+name = "NixOS deployment VM check"
+trigger = ["verification"]
+argv = [
+  "nix", "build", "--no-link", "--no-update-lock-file",
+  "--max-jobs", "1", "--print-build-logs",
+  ".#checks.x86_64-linux.deployment-vm",
+]
+hours = 2
+exclusive = true
+paths = [
+  "nix/**",
+  "deploy/**",
+  "crates/shared/**",
+  "crates/markdown-compiler/**",
+  "crates/diagram-renderer/**",
+  "crates/server/**",
+  "Cargo.toml",
+  "Cargo.lock",
+  "LICENSE",
+  "flake.nix",
+  "flake.lock",
+]
+always_on = ["flake.nix", "flake.lock"]
+
+[stages.release-test]
+name = "Release validation tests"
+trigger = ["verification", "scheduled", "pre-release"]
+argv = ["nix", "develop", "--no-update-lock-file", "--command", "python3", "scripts/release_test.py"]
+hours = 1
+jobs_per_shard = 2
+mem_per_shard_gb = 2
+paths = [
+  "scripts/release*.py",
+  ".github/workflows/release.yml",
+  "Cargo.toml",
+  "Cargo.lock",
+  "LICENSE",
+  "flake.lock",
+]
+always_on = ["flake.nix", "flake.lock"]
+
+[stages.flake-check]
+name = "Full Linux flake checks"
+trigger = ["extended", "scheduled", "pre-release"]
+argv = ["nix", "flake", "check", "--no-update-lock-file", "--max-jobs", "1", "--print-build-logs"]
+hours = 3
+exclusive = true
