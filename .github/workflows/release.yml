@@ -88,6 +88,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
+      - &cargo-user-agent
+        name: Exclude project CI from crates.io download counts
+        if: github.repository == 'tee8z/maincopy'
+        shell: bash
+        run: echo 'CARGO_HTTP_USER_AGENT=tee8z-build/1.0' >> "$GITHUB_ENV"
       - name: Check out trusted automation from the dispatched master revision
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -111,6 +116,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
+      - *cargo-user-agent
       - name: Check out trusted automation from the dispatched master revision
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -168,6 +174,7 @@ jobs:
             target: aarch64-unknown-linux-gnu
             runner: ubuntu-24.04-arm
     steps:
+      - *cargo-user-agent
       - name: Check out the candidate without executing it
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -361,6 +368,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
+      - *cargo-user-agent
       - name: Check out trusted automation from the dispatched master revision
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
