@@ -3,7 +3,7 @@
 ## Unreleased
 
 - Replace the hand-rolled SQLite mutation queue and writer task with
-  `sole-writer` (`0.2.2`), keeping domain stores pure SQL and running WAL mode
+  `sole-writer` (`0.4.0`), keeping domain stores pure SQL and running WAL mode
   with `PRAGMA synchronous = FULL`.
 
 ## 0.1.7

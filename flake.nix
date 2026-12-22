@@ -315,6 +315,14 @@
 
             MAINCOPY_DEV_SHELL = "1";
             RUST_BACKTRACE = "1";
+
+            # The frontend build rejects symlinks in every output path component.
+            # Give unseeded verification runs a checkout-local Cargo target directory.
+            shellHook = ''
+              if [[ -n "''${ORDER_UP_TIER:-}" && -z "''${CARGO_TARGET_DIR:-}" ]]; then
+                export CARGO_TARGET_DIR="$PWD/.cargo-target"
+              fi
+            '';
           };
         }
       );
