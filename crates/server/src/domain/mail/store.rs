@@ -1278,7 +1278,7 @@ async fn receipt(
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::{path::Path, time::Duration};
 
     use maincopy_shared::auth::{
         AdminAuditEventId, AdminSessionId, AgentCredentialId, UserId, UserRole, UserStatus,
@@ -1319,6 +1319,8 @@ mod tests {
         restore::RestoreError,
     };
 
+    const CLAIM_LEASE_SECONDS: u32 = 30;
+
     struct Harness {
         root: tempfile::TempDir,
         store: DatabaseStore,
@@ -1329,6 +1331,10 @@ mod tests {
 
     impl Harness {
         async fn start() -> Self {
+            Self::start_with_queue_wait(sole_writer::DEFAULT_QUEUE_WAIT).await
+        }
+
+        async fn start_with_queue_wait(queue_wait: Duration) -> Self {
             let root = tempfile::tempdir().unwrap();
             let path = root.path().join("state/maincopy.db");
             let (store, writer) = database::open(configuration(&path)).await.unwrap();
@@ -1343,7 +1349,7 @@ mod tests {
             .unwrap();
             seed(&mut connection).await;
             connection.close().await.unwrap();
-            let mut harness = Self::open(root).await;
+            let mut harness = Self::open_with_queue_wait(root, queue_wait).await;
             harness
                 .store
                 .subscribers
@@ -1376,8 +1382,14 @@ mod tests {
         }
 
         async fn open(root: tempfile::TempDir) -> Self {
+            Self::open_with_queue_wait(root, sole_writer::DEFAULT_QUEUE_WAIT).await
+        }
+
+        async fn open_with_queue_wait(root: tempfile::TempDir, queue_wait: Duration) -> Self {
             let path = root.path().join("state/maincopy.db");
-            let (store, writer) = database::open(configuration(&path)).await.unwrap();
+            let (store, writer) = database::open_with_queue_wait(configuration(&path), queue_wait)
+                .await
+                .unwrap();
             let shutdown = CancellationToken::new();
             let stopping = shutdown.clone();
             let writer = tokio::spawn(async move {
@@ -1441,7 +1453,7 @@ mod tests {
                 .mail
                 .claim(ClaimCampaign {
                     configuration_binding: [7; 32],
-                    lease_seconds: 30,
+                    lease_seconds: CLAIM_LEASE_SECONDS,
                     now,
                 })
                 .await
@@ -2323,7 +2335,12 @@ mod tests {
     #[tokio::test]
     async fn recipient_admission_is_ordered_with_cancellation_and_drains_only_recorded_attempts() {
         for admit_first in [true, false] {
-            let harness = Harness::start().await;
+            // Both commands queue before the writer runs. Give the second one
+            // the claim lease interval to start so a slow first commit doesn't
+            // turn this ordering check into a test of the two-second queue wait.
+            let harness =
+                Harness::start_with_queue_wait(Duration::from_secs(CLAIM_LEASE_SECONDS.into()))
+                    .await;
             let recipient = harness.recipient("recipient@example.test").await;
             let claimed = harness.claimed_at(2700, OffsetDateTime::now_utc()).await;
             let mut cancellation = cancel(&claimed, 2702);
