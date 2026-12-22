@@ -337,6 +337,11 @@ jobs:
     needs: [changes]
     if: needs.changes.outputs.release == 'true'
     steps:
+      - &cargo-user-agent
+        name: Exclude project CI from crates.io download counts
+        if: github.repository == 'tee8z/maincopy'
+        shell: bash
+        run: echo 'CARGO_HTTP_USER_AGENT=tee8z-build/1.0' >> "$GITHUB_ENV"
       - name: Check out repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
@@ -360,6 +365,7 @@ jobs:
     needs: [changes]
     if: needs.changes.outputs.cli_or_shared == 'true'
     steps:
+      - *cargo-user-agent
       - name: Check out repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
