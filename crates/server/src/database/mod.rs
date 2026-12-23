@@ -57,6 +57,13 @@ static MIGRATOR: Migrator = sqlx::migrate!();
 pub(crate) async fn open(
     configuration: DatabaseConfigurationView<'_>,
 ) -> Result<(DatabaseStore, DatabaseWriter), DatabaseStartupError> {
+    open_with_queue_wait(configuration, sole_writer::DEFAULT_QUEUE_WAIT).await
+}
+
+pub(crate) async fn open_with_queue_wait(
+    configuration: DatabaseConfigurationView<'_>,
+    queue_wait: Duration,
+) -> Result<(DatabaseStore, DatabaseWriter), DatabaseStartupError> {
     reject_unaccepted_candidate(configuration.path).map_err(|source| {
         DatabaseStartupError::RestoreAcceptance {
             source: Box::new(source),
@@ -77,6 +84,7 @@ pub(crate) async fn open(
     let capacity = configuration.writer_queue_capacity.get();
     let busy_timeout = configuration.busy_timeout.get();
     let open_options = SoleWriterOpenOptions::new(configuration.path, capacity)
+        .queue_wait(queue_wait)
         .reader_max_connections(max_connections)
         .lock_wait(busy_timeout);
 
