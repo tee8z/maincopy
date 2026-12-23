@@ -1878,10 +1878,7 @@ mod tests {
     impl ManagedSourceFixture {
         async fn start() -> Self {
             let root = tempfile::tempdir().unwrap();
-            let work = root.path().join("work");
-            run_fixture_git(root.path(), ["init", "--initial-branch=main", "work"]);
-            run_fixture_git(&work, ["config", "user.name", "Maincopy test"]);
-            run_fixture_git(&work, ["config", "user.email", "test@example.test"]);
+            let work = init_fixture_worktree(root.path());
             write_valid_site(&work, "Initial managed post", "Initial managed body.");
             commit_fixture(&work, "initial managed content");
 
@@ -2942,10 +2939,7 @@ mod tests {
     #[tokio::test]
     async fn managed_sync_fetches_only_one_branch_and_materializes_one_subdirectory() {
         let root = tempfile::tempdir().unwrap();
-        let work = root.path().join("work");
-        run_fixture_git(root.path(), ["init", "--initial-branch=main", "work"]);
-        run_fixture_git(&work, ["config", "user.name", "Maincopy test"]);
-        run_fixture_git(&work, ["config", "user.email", "test@example.test"]);
+        let work = init_fixture_worktree(root.path());
         fs::create_dir_all(work.join("site/posts")).unwrap();
         fs::write(
             work.join("site/publication.toml"),
@@ -2957,6 +2951,10 @@ mod tests {
         fs::write(work.join("outside.txt"), "not content\n").unwrap();
         run_fixture_git(&work, ["add", "."]);
         run_fixture_git(&work, ["commit", "-m", "main content"]);
+        assert!(
+            fixture_git_output(&work, ["cat-file", "commit", "HEAD"])
+                .contains("gpgsig -----BEGIN SSH SIGNATURE-----")
+        );
         let excluded_ancestor = fixture_git_output(&work, ["rev-parse", "HEAD"]);
         fs::write(work.join("outside.txt"), "new non-content revision\n").unwrap();
         commit_fixture(&work, "main tip");
@@ -3045,7 +3043,7 @@ mod tests {
         };
         assert!(candidate.tree.publication.source.contains("Managed"));
         assert_eq!(candidate.tree.posts.len(), 1);
-        let ignored_present = StdCommand::new("git")
+        let ignored_present = fixture_git_command()
             .args([
                 "--git-dir",
                 sync.mirror_path().to_str().unwrap(),
@@ -3060,7 +3058,7 @@ mod tests {
             !ignored_present,
             "the unconfigured branch entered the mirror"
         );
-        let ancestor_present = StdCommand::new("git")
+        let ancestor_present = fixture_git_command()
             .args([
                 "--git-dir",
                 sync.mirror_path().to_str().unwrap(),
@@ -3130,7 +3128,7 @@ mod tests {
             commit_hex(&replacement_candidate.source_commit),
             replacement
         );
-        let previous_head_present = StdCommand::new("git")
+        let previous_head_present = fixture_git_command()
             .args([
                 "--git-dir",
                 sync.mirror_path().to_str().unwrap(),
@@ -3256,16 +3254,50 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    fn run_fixture_git<const LENGTH: usize>(directory: &Path, arguments: [&str; LENGTH]) {
-        let status = StdCommand::new("git")
-            .current_dir(directory)
-            .args(arguments)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
+    fn init_fixture_worktree(root: &Path) -> PathBuf {
+        let work = root.join("work");
+        run_fixture_git(root, ["init", "--initial-branch=main", "work"]);
+
+        // Keep the disposable signing key outside the tree staged by git add.
+        let key = root.join("fixture-signing-key");
+        let keygen = option_env!("MAINCOPY_SSH_KEYGEN").unwrap_or("ssh-keygen");
+        let output = StdCommand::new(keygen)
+            .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+            .arg(&key)
+            .output()
             .unwrap();
-        assert!(status.success());
+        assert!(
+            output.status.success(),
+            "fixture key generation failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        for (name, value) in [
+            ("user.name", "Maincopy test"),
+            ("user.email", "test@example.test"),
+            ("gpg.format", "ssh"),
+            ("gpg.ssh.program", keygen),
+            ("user.signingKey", key.to_str().unwrap()),
+            ("commit.gpgSign", "true"),
+        ] {
+            run_fixture_git(&work, ["config", name, value]);
+        }
+        work
+    }
+
+    #[cfg(target_os = "linux")]
+    fn fixture_git_command() -> StdCommand {
+        let mut command = StdCommand::new("git");
+        command
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null");
+        command
+    }
+
+    #[cfg(target_os = "linux")]
+    fn run_fixture_git<const LENGTH: usize>(directory: &Path, arguments: [&str; LENGTH]) {
+        fixture_git_output(directory, arguments);
     }
 
     #[cfg(target_os = "linux")]
@@ -3273,14 +3305,17 @@ mod tests {
         directory: &Path,
         arguments: [&str; LENGTH],
     ) -> String {
-        let output = StdCommand::new("git")
+        let output = fixture_git_command()
             .current_dir(directory)
             .args(arguments)
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
             .output()
             .unwrap();
-        assert!(output.status.success());
+        assert!(
+            output.status.success(),
+            "fixture git {arguments:?} failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
         String::from_utf8(output.stdout).unwrap().trim().to_owned()
     }
 }

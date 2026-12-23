@@ -938,22 +938,18 @@ fn initialize_remote(root: &Path, work: &Path, remote: &Path) {
             work.as_os_str(),
         ],
     );
-    run_git(
-        work,
-        [
-            OsStr::new("config"),
-            OsStr::new("user.name"),
-            OsStr::new("Maincopy integration test"),
-        ],
-    );
-    run_git(
-        work,
-        [
-            OsStr::new("config"),
-            OsStr::new("user.email"),
-            OsStr::new("integration@example.test"),
-        ],
-    );
+    let signing_key = root.join("fixture-signing-key");
+    generate_fixture_key(&signing_key);
+    for (name, value) in [
+        ("user.name", OsStr::new("Maincopy integration test")),
+        ("user.email", OsStr::new("integration@example.test")),
+        ("gpg.format", OsStr::new("ssh")),
+        ("gpg.ssh.program", OsStr::new(fixture_keygen())),
+        ("user.signingKey", signing_key.as_os_str()),
+        ("commit.gpgSign", OsStr::new("true")),
+    ] {
+        run_git(work, [OsStr::new("config"), OsStr::new(name), value]);
+    }
     write_site(work, INITIAL_TITLE, INITIAL_BODY);
     commit(work, "initial managed content");
     run_git(
@@ -1049,19 +1045,27 @@ fn shell_literal(path: &Path) -> String {
     format!("'{}'", value.replace('\'', "'\"'\"'"))
 }
 
-fn write_credentials(root: &Path) {
-    let credentials = root.join("credentials");
-    fs::create_dir(&credentials).expect("credential fixture directory must be created");
-    let private_key = credentials.join("source-key");
-    let child = Command::new(option_env!("MAINCOPY_SSH_KEYGEN").unwrap_or("ssh-keygen"))
+fn fixture_keygen() -> &'static str {
+    option_env!("MAINCOPY_SSH_KEYGEN").unwrap_or("ssh-keygen")
+}
+
+fn generate_fixture_key(private_key: &Path) {
+    let child = Command::new(fixture_keygen())
         .args(["-q", "-t", "ed25519", "-N", "", "-f"])
-        .arg(&private_key)
+        .arg(private_key)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("fixture deploy key generation must start");
-    assert_process_success("fixture deploy key generation", CapturedChild::new(child));
+        .expect("fixture key generation must start");
+    assert_process_success("fixture key generation", CapturedChild::new(child));
+}
+
+fn write_credentials(root: &Path) {
+    let credentials = root.join("credentials");
+    fs::create_dir(&credentials).expect("credential fixture directory must be created");
+    let private_key = credentials.join("source-key");
+    generate_fixture_key(&private_key);
     fs::set_permissions(&private_key, fs::Permissions::from_mode(0o600))
         .expect("private key fixture must be owner-only");
     fs::write(
@@ -1202,15 +1206,7 @@ where
     Arguments: IntoIterator<Item = Argument>,
     Argument: AsRef<OsStr>,
 {
-    let status = Command::new("git")
-        .current_dir(directory)
-        .args(arguments)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .expect("Git fixture command must start");
-    assert!(status.success(), "Git fixture command failed");
+    git_output(directory, arguments);
 }
 
 fn git_output<Arguments, Argument>(directory: &Path, arguments: Arguments) -> String
@@ -1219,6 +1215,10 @@ where
     Argument: AsRef<OsStr>,
 {
     let child = Command::new("git")
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").expect("Git requires PATH"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .current_dir(directory)
         .args(arguments)
         .stdin(Stdio::null())
