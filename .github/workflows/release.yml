@@ -92,6 +92,7 @@ jobs:
         name: Exclude project CI from crates.io download counts
         if: github.repository == 'tee8z/maincopy'
         shell: bash
+        working-directory: .
         run: echo 'CARGO_HTTP_USER_AGENT=tee8z-build/1.0' >> "$GITHUB_ENV"
       - name: Check out trusted automation from the dispatched master revision
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
